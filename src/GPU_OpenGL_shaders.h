@@ -56,87 +56,51 @@ layout(location = 0) out vec4 oColor;
 
 void main()
 {
-    ivec4 pixel = ivec4(texelFetch(ScreenTex, ivec2(fTexcoord), 0));
-
-    ivec4 mbright = ivec4(texelFetch(ScreenTex, ivec2(256*3, int(fTexcoord.y)), 0));
+    ivec2 coord = ivec2(fTexcoord);
+    ivec4 pixel;
+    ivec4 mbright = ivec4(texelFetch(ScreenTex, ivec2(256*3, coord.y), 0));
     int dispmode = mbright.b & 0x3;
-
-    // mbright.a == HOFS bit0..7
-    // mbright.b bit7 == HOFS bit8 (sign)
-    float _3dxpos = float(mbright.a - ((mbright.b & 0x80) * 2));
 
     if (dispmode == 1)
     {
-        ivec4 val1 = pixel;
-        ivec4 val2 = ivec4(texelFetch(ScreenTex, ivec2(fTexcoord) + ivec2(256,0), 0));
-        ivec4 val3 = ivec4(texelFetch(ScreenTex, ivec2(fTexcoord) + ivec2(512,0), 0));
-
+        ivec4 val3 = ivec4(texelFetch(ScreenTex, coord + ivec2(512,0), 0));
         int compmode = val3.a & 0xF;
-        int eva, evb, evy;
 
-        if (compmode == 4)
+        if (compmode <= 4)
         {
-            // 3D on top, blending
-
-            float xpos = fTexcoord.x + _3dxpos;
-            float ypos = mod(fTexcoord.y, 192.0);
-            ivec4 _3dpix = ivec4(texelFetch(_3DTex, ivec2(vec2(xpos, ypos) * float(u3DScale)), 0).bgra
+            // mbright.a contains HOFS bits 0-7. mbright.b bit 7 is the sign.
+            float offset = float(mbright.a - ((mbright.b & 0x80) * 2));
+            vec2 pos = vec2(fTexcoord.x + offset, mod(fTexcoord.y, 192.0));
+            ivec4 pix3d = ivec4(texelFetch(_3DTex, ivec2(pos * float(u3DScale)), 0).bgra
                          * vec4(63,63,63,31));
 
-            if (_3dpix.a > 0)
+            if (pix3d.a <= 0)
+                pixel = ivec4(texelFetch(ScreenTex, coord + ivec2(256,0), 0));
+            else if (compmode == 4 && pix3d.a < 31)
             {
-                eva = (_3dpix.a & 0x1F) + 1;
-                evb = 32 - eva;
-
-                val1 = ((_3dpix * eva) + (val1 * evb) + 0x10) >> 5;
-                val1 = min(val1, 0x3F);
+                // At full 3D alpha the base plane contributes zero.
+                ivec4 base = ivec4(texelFetch(ScreenTex, coord, 0));
+                int eva = (pix3d.a & 0x1F) + 1;
+                int evb = 32 - eva;
+                pixel = min(((pix3d * eva) + (base * evb) + 0x10) >> 5, 0x3F);
+            }
+            else if (compmode == 1)
+            {
+                ivec4 base = ivec4(texelFetch(ScreenTex, coord, 0));
+                pixel = ((base * val3.g) + (pix3d * val3.b) + 0x8) >> 4;
             }
             else
-                val1 = val2;
-        }
-        else if (compmode == 1)
-        {
-            // 3D on bottom, blending
-
-            float xpos = fTexcoord.x + _3dxpos;
-            float ypos = mod(fTexcoord.y, 192.0);
-            ivec4 _3dpix = ivec4(texelFetch(_3DTex, ivec2(vec2(xpos, ypos)*float(u3DScale)), 0).bgra
-                         * vec4(63,63,63,31));
-
-            if (_3dpix.a > 0)
             {
-                eva = val3.g;
-                evb = val3.b;
-
-                val1 = ((val1 * eva) + (_3dpix * evb) + 0x8) >> 4;
-                val1 = min(val1, 0x3F);
+                pixel = pix3d;
+                if      (compmode == 2) pixel += (((0x3F - pixel) * val3.g) + 0x8) >> 4;
+                else if (compmode == 3) pixel -= ((pixel * val3.g) + 0x7) >> 4;
             }
-            else
-                val1 = val2;
         }
-        else if (compmode <= 3)
-        {
-            // 3D on top, normal/fade
-
-            float xpos = fTexcoord.x + _3dxpos;
-            float ypos = mod(fTexcoord.y, 192.0);
-            ivec4 _3dpix = ivec4(texelFetch(_3DTex, ivec2(vec2(xpos, ypos)*float(u3DScale)), 0).bgra
-                         * vec4(63,63,63,31));
-
-            if (_3dpix.a > 0)
-            {
-                evy = val3.g;
-
-                val1 = _3dpix;
-                if      (compmode == 2) val1 += (((0x3F - val1) * evy) + 0x8) >> 4;
-                else if (compmode == 3) val1 -= ((val1 * evy) + 0x7) >> 4;
-            }
-            else
-                val1 = val2;
-        }
-
-        pixel = val1;
+        else
+            pixel = ivec4(texelFetch(ScreenTex, coord, 0));
     }
+    else
+        pixel = ivec4(texelFetch(ScreenTex, coord, 0));
 
     if (dispmode != 0)
     {

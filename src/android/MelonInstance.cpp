@@ -55,6 +55,10 @@ MelonInstance::MelonInstance(int instanceId, std::shared_ptr<EmulatorConfigurati
         nds = new NDS(std::move(*args), this);
     }
 
+    // The Android frame limiter targets 60 Hz. Configure the blip resampler
+    // before either thread starts, keeping its state on the emulation thread.
+    nds->SPU.SetOutputSkew(60.0 / 59.8260982880808);
+
     if (configuration->userInternalFirmwareAndBios)
     {
         std::filesystem::path firmwarePath = MelonDSAndroid::internalFilesDir;
@@ -449,9 +453,9 @@ int MelonInstance::readAudioOutput(s16* buffer, int length)
     return nds->SPU.ReadOutput(buffer, length);
 }
 
-void MelonInstance::setAudioOutputSkew(double skew)
+int MelonInstance::queuedAudioFrames() const
 {
-    nds->SPU.SetOutputSkew(skew);
+    return nds->SPU.GetOutputSize();
 }
 
 bool MelonInstance::takeScreenshot()

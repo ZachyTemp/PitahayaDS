@@ -1,60 +1,66 @@
 #include "OboeCallback.h"
 #include "types.h"
 #include "Platform.h"
-#include "SPU.h"
+#include <algorithm>
+#include <cstring>
 
 using namespace melonDS;
 
-#define INTERNAL_FRAME_RATE 59.8260982880808f
-
-OboeCallback::OboeCallback(int volume, void (*onErrorCallback)(void), std::ostream* recordingStream) : _volume(volume), onErrorCallback(onErrorCallback), _recordingStream(recordingStream) {
-    audioSampleFrac = 0;
-}
+OboeCallback::OboeCallback(int volume, void (*onErrorCallback)(void), std::ostream* recordingStream)
+    : _volume(volume), onErrorCallback(onErrorCallback), _recordingStream(recordingStream) {}
 
 oboe::DataCallbackResult
 OboeCallback::onAudioReady(oboe::AudioStream *stream, void *audioData, int32_t numFrames) {
+    if (numFrames <= 0) return oboe::DataCallbackResult::Continue;
+    auto *out = static_cast<s16*>(audioData);
     auto currentInstance = activeInstance.lock();
-
-    if (!currentInstance)
-    {
-        memset(audioData, 0, numFrames * sizeof(u16) * 2);
-        return oboe::DataCallbackResult::Continue;
+    // Build an initial reserve, but after a shortage resume as soon as one
+    // callback (at most a guest frame) is queued instead of adding another gap.
+    constexpr int guestFrameSamples = 800;
+    const int primeTarget = std::min<int>(numFrames, guestFrameSamples)
+                         + (startedPlayback ? 0 : guestFrameSamples);
+    bool waiting = priming && (!currentInstance || currentInstance->queuedAudioFrames() < primeTarget);
+    if (priming && !waiting) {
+        priming = false;
+        startedPlayback = true;
+        edgeRemaining = edgeFrames;
+        std::copy_n(lastOutput, 2, edgeOrigin);
     }
 
-    int len = numFrames;
-
-    double skew = std::clamp(60.0 / INTERNAL_FRAME_RATE, 0.995, 1.005);
-    currentInstance->setAudioOutputSkew(skew);
-
-    int len_in = getNumSamplesOut(len);
-    if (len_in > numFrames) len_in = numFrames;
-
-    int num_in = currentInstance->readAudioOutput((s16*) audioData, len_in);
-
-    if (num_in < 1)
-    {
-        memset(audioData, 0, len * sizeof(s16) * 2);
-        return oboe::DataCallbackResult::Continue;
+    int actual = currentInstance && !waiting ? currentInstance->readAudioOutput(out, numFrames) : 0;
+    if (currentInstance) countOutput(numFrames, actual, waiting);
+    if (_volume < 256) {
+        for (int i = 0; i < actual * 2; i++)
+            out[i] = (static_cast<s32>(out[i]) * _volume) >> 8;
     }
 
-    if (_volume < 256)
-    {
-        s16* samples = (s16*) audioData;
-        for (int i = 0; i < num_in * 2; i++)
-            samples[i] = ((s32) samples[i] * _volume) >> 8;
+    const int rising = std::min(actual, edgeRemaining);
+    for (int i = 0; i < rising; ++i) {
+        --edgeRemaining;
+        for (int c = 0; c < 2; ++c) {
+            out[2*i+c] = (edgeOrigin[c] * edgeRemaining + out[2*i+c] * (edgeFrames-edgeRemaining)) / edgeFrames;
+        }
     }
+    if (actual > 0) std::copy_n(out + 2*(actual-1), 2, lastOutput);
 
-    if (num_in < len_in)
-    {
-        int last = num_in - 1;
-
-        for (int i = num_in; i < len_in; i++)
-            ((u32*)audioData)[i] = ((u32*)audioData)[last];
+    if (actual < numFrames) {
+        if (!priming) {
+            priming = true;
+            edgeRemaining = edgeFrames;
+            std::copy_n(lastOutput, 2, edgeOrigin);
+        }
+        const int falling = std::min<int>(numFrames - actual, edgeRemaining);
+        for (int i = actual; i < actual + falling; ++i) {
+            --edgeRemaining;
+            for (int c = 0; c < 2; ++c)
+                out[2*i+c] = edgeOrigin[c] * edgeRemaining / edgeFrames;
+        }
+        std::fill(out + 2*(actual + falling), out + 2*numFrames, 0);
+        std::copy_n(out + 2*(numFrames-1), 2, lastOutput);
     }
 
     if (_recordingStream) [[unlikely]]
-        _recordingStream->write((char*) audioData, numFrames * sizeof(s16) * 2);
-
+        _recordingStream->write(reinterpret_cast<char*>(audioData), numFrames * sizeof(s16) * 2);
     return oboe::DataCallbackResult::Continue;
 }
 
@@ -65,13 +71,23 @@ void OboeCallback::onErrorAfterClose(oboe::AudioStream* stream, oboe::Result res
     }
 }
 
-int OboeCallback::getNumSamplesOut(int len)
+void OboeCallback::countOutput(int requested, int actual, bool waitedForPrime)
 {
-    // TODO: adjust to game speed
-    float f_len_in = len /* * (curFPS/60.0)*/;
-    f_len_in += audioSampleFrac;
-    int len_in = (int) floor(f_len_in);
-    audioSampleFrac = f_len_in - len_in;
+    requestedFrames.fetch_add(requested, std::memory_order_relaxed);
+    if (actual == requested) return;
+    missingFrames.fetch_add(requested - actual, std::memory_order_relaxed);
+    if (waitedForPrime)
+        primingFrames.fetch_add(requested, std::memory_order_relaxed);
+    else
+        shortReads.fetch_add(1, std::memory_order_relaxed);
+}
 
-    return len_in;
+void OboeCallback::logOutputStatistics() const
+{
+    using namespace std;
+    Platform::Log(Platform::Info, "AudioFIFO requested=%llu missing=%llu priming=%llu shortReads=%llu",
+        static_cast<unsigned long long>(requestedFrames.load(memory_order_relaxed)),
+        static_cast<unsigned long long>(missingFrames.load(memory_order_relaxed)),
+        static_cast<unsigned long long>(primingFrames.load(memory_order_relaxed)),
+        static_cast<unsigned long long>(shortReads.load(memory_order_relaxed)));
 }

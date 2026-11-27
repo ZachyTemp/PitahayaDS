@@ -19,6 +19,7 @@
 #pragma once
 
 #ifdef OGLRENDERER_ENABLED
+#include <optional>
 #include "GPU3D.h"
 #include "GPU_OpenGL.h"
 #include "OpenGLSupport.h"
@@ -42,7 +43,7 @@ public:
 
     void VCount144(GPU& gpu) override {};
     void RenderFrame(GPU& gpu) override;
-    void RestartFrame(GPU&) override { PreviousFrameSkipped = true; }
+    void RestartFrame(GPU&) override;
     void Stop(const GPU& gpu) override;
     u32* GetLine(int line) override;
 
@@ -88,6 +89,7 @@ private:
     int RenderPolygonBatch(int i) const;
     int RenderPolygonEdgeBatch(int i) const;
     void RenderSceneChunk(const GPU3D& gpu3d, int y, int h);
+    void QueueCaptureReadback();
 
     enum
     {
@@ -121,6 +123,7 @@ private:
         u32 _pad1[2];               // int        306 / 2
     } ShaderConfig {};
 
+    decltype(ShaderConfig) UploadedShaderConfig {};
     GLuint ShaderConfigUBO {};
     int NumFinalPolys {}, NumOpaqueFinalPolys {};
 
@@ -158,6 +161,9 @@ private:
     std::array<bool, 6> PaletteUploaded {};
     bool HalfRate3D = false;
     bool PreviousFrameSkipped = true;
+    std::optional<u64> RenderedRevision;
+    bool CaptureRequested = false;
+    bool CaptureQueued = false;
 
     int ScaleFactor {};
     bool BetterPolygons {};

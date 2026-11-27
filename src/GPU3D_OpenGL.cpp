@@ -21,6 +21,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <utility>
 #include "NDS.h"
 #include "GPU.h"
 #include "GPU3D_OpenGL_shaders.h"
@@ -336,6 +337,9 @@ void GLRenderer::SetRenderSettings(bool betterpolygons, int scale) noexcept
 
     CurGLCompositor.SetScaleFactor(scale);
     PreviousFrameSkipped = true;
+    RenderedRevision.reset();
+    CaptureRequested = false;
+    CaptureQueued = false;
     ScaleFactor = scale;
     BetterPolygons = betterpolygons;
 
@@ -1124,15 +1128,11 @@ void GLRenderer::RenderSceneChunk(const GPU3D& gpu3d, int y, int h)
 
 void GLRenderer::RenderFrame(GPU& gpu)
 {
+    [[maybe_unused]] const bool frequentCapture = std::exchange(CaptureRequested, false);
     const bool capturePending = gpu.GPU2D_A.CaptureCnt & (1u << 31);
     const bool skipFrame = HalfRate3D && !PreviousFrameSkipped && !capturePending;
     PreviousFrameSkipped = skipFrame;
     if (skipFrame) return;
-
-    CurShaderID = -1;
-
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, MainFramebuffer);
 
     ShaderConfig.uScreenSize[0] = ScreenW;
     ShaderConfig.uScreenSize[1] = ScreenH;
@@ -1184,12 +1184,17 @@ void GLRenderer::RenderFrame(GPU& gpu)
     ShaderConfig.uFogOffset = gpu.GPU3D.RenderFogOffset;
     ShaderConfig.uFogShift = gpu.GPU3D.RenderFogShift;
 
-    glBindBuffer(GL_UNIFORM_BUFFER, ShaderConfigUBO);
-    void* unibuf = glMapBufferRange(GL_UNIFORM_BUFFER, 0, sizeof(ShaderConfig), GL_MAP_WRITE_BIT);
-    if (unibuf) memcpy(unibuf, &ShaderConfig, sizeof(ShaderConfig));
-    glUnmapBuffer(GL_UNIFORM_BUFFER);
+    // The UBO was initialized from the same zero-initialized configuration.
+    bool shaderConfigChanged = memcmp(&ShaderConfig, &UploadedShaderConfig, sizeof(ShaderConfig)) != 0;
+    if (shaderConfigChanged)
+    {
+        glBindBuffer(GL_UNIFORM_BUFFER, ShaderConfigUBO);
+        glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(ShaderConfig), &ShaderConfig);
+        UploadedShaderConfig = ShaderConfig;
+    }
 
     // Only transfer the texture and palette slots whose source bytes have changed.
+    bool textureDataChanged = false;
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, TexMemID);
     for (int i = 0; i < 4; i++)
@@ -1209,6 +1214,7 @@ void GLRenderer::RenderFrame(GPU& gpu)
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, i*128, 1024, 128, GL_RED_INTEGER, GL_UNSIGNED_BYTE, vram);
         memcpy(uploaded.data(), vram, uploaded.size());
         TextureUploaded[i] = true;
+        textureDataChanged = true;
     }
 
     glActiveTexture(GL_TEXTURE1);
@@ -1243,7 +1249,19 @@ void GLRenderer::RenderFrame(GPU& gpu)
 
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, i*8, 1024, 8, GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1, convertedPalette.data());
         PaletteUploaded[i] = true;
+        textureDataChanged = true;
     }
+
+    // MainFramebuffer is persistent. A revision (rather than just "same as
+    // last VBlank") also accounts for scene changes across half-rate skips.
+    if (!capturePending && !textureDataChanged && !shaderConfigChanged && RenderedRevision == gpu.GPU3D.RenderRevision)
+        return;
+    RenderedRevision = gpu.GPU3D.RenderRevision;
+    CaptureQueued = false;
+
+    CurShaderID = -1;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, MainFramebuffer);
 
     glDisable(GL_SCISSOR_TEST);
     glEnable(GL_DEPTH_TEST);
@@ -1322,14 +1340,46 @@ void GLRenderer::RenderFrame(GPU& gpu)
 
         RenderSceneChunk(gpu.GPU3D, 0, 192);
     }
+
+#ifdef __ANDROID__
+    // The compositor and capture consume only attachment 0. Clear overwrites
+    // the working attachments on the next draw, so a tiled GPU may discard them.
+    constexpr GLenum transientAttachments[] = {
+        GL_COLOR_ATTACHMENT1, GL_DEPTH_ATTACHMENT, GL_STENCIL_ATTACHMENT
+    };
+    glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, 3, transientAttachments);
+
+    // Display capture can read this exact color buffer on the next frame.
+    // Start the transfer during VBlank after a frame that requested capture.
+    if (frequentCapture)
+        QueueCaptureReadback();
+#endif
+}
+
+void GLRenderer::RestartFrame(GPU&)
+{
+    PreviousFrameSkipped = true;
+    RenderedRevision.reset();
+    CaptureRequested = false;
+    CaptureQueued = false;
 }
 
 void GLRenderer::Stop(const GPU& gpu)
 {
+    RenderedRevision.reset();
+    CaptureRequested = false;
+    CaptureQueued = false;
     CurGLCompositor.Stop(gpu);
 }
 
 void GLRenderer::PrepareCaptureFrame()
+{
+    CaptureRequested = true;
+    if (!CaptureQueued)
+        QueueCaptureReadback();
+}
+
+void GLRenderer::QueueCaptureReadback()
 {
     glBindFramebuffer(GL_READ_FRAMEBUFFER, MainFramebuffer);
     glReadBuffer(GL_COLOR_ATTACHMENT0);
@@ -1341,6 +1391,7 @@ void GLRenderer::PrepareCaptureFrame()
     glBindBuffer(GL_PIXEL_PACK_BUFFER, PixelbufferID);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, DownscaleFramebuffer);
     glReadPixels(0, 0, 256, 192, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    CaptureQueued = true;
 }
 
 void GLRenderer::Blit(const GPU& gpu)

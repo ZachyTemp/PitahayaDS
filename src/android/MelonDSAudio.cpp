@@ -77,6 +77,7 @@ namespace MelonDSAndroid
                 audioStream->close();
             }
 
+            if (outputCallback) outputCallback->logOutputStatistics();
             audioStream = nullptr;
             outputCallback = nullptr;
         }
@@ -298,8 +299,10 @@ namespace MelonDSAndroid
 
     void pauseAudio()
     {
-        if (audioStream)
+        if (audioStream) {
             audioStream->requestPause();
+            if (outputCallback) outputCallback->logOutputStatistics();
+        }
 
         if (micInputStream)
             micInputStream->requestStop();

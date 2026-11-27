@@ -168,6 +168,7 @@ void GPU3D::SetCurrentRenderer(std::unique_ptr<Renderer3D>&& renderer) noexcept
 
 void GPU3D::ResetRenderingState() noexcept
 {
+    ++RenderRevision;
     RenderNumPolygons = 0;
 
     RenderDispCnt = 0;
@@ -556,6 +557,8 @@ void GPU3D::DoSavestate(Savestate* file) noexcept
     file->Var32(&TexParam);
     file->Var32(&TexPalette);
     RenderFrameIdentical = false;
+    if (!file->Saving)
+        ++RenderRevision;
     if (softRenderer)
     {
         if (!file->Saving)
@@ -2506,6 +2509,9 @@ void GPU3D::VBlank() noexcept
                     && memcmp(RenderFogDensityTable + 1, FogDensityTable, 32) == 0
                     && memcmp(RenderToonTable, ToonTable, 32*2) == 0;
             }
+
+            if (!RenderFrameIdentical)
+                ++RenderRevision;
 
             RenderDispCnt = DispCnt;
             RenderAlphaRef = AlphaRef;
