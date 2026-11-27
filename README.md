@@ -6,7 +6,7 @@ PitahayaDS is an unofficial fork of [melonDS Android](https://github.com/rafaelv
 
 [Download the signed ARM64 APK](https://github.com/ZachyTemp/PitahayaDS/releases/download/v1.1/PitahayaDS-1.1-arm64.apk) · [Release notes and source archive](https://github.com/ZachyTemp/PitahayaDS/releases/tag/v1.1)
 
-## What’s in 1.0
+## What’s in 1.1
 
 - **Potato mode** in Settings → Video. It redraws 3D on alternate frames and uses 1× internal resolution in OpenGL. Game timing, audio, and 2D graphics keep their usual update rates. 3D motion can look less smooth. The mode is off by default.
 - **Controller-to-touch mapping** for games like Dementium II. Configure a right-stick aim area and map buttons to touchscreen targets.
@@ -17,14 +17,6 @@ In one short uncapped Mario Kart DS replay on a Redmi Pad 2, Potato mode raised 
 PitahayaDS installs beside official melonDS. Its settings and controller mappings are separate. For saves in shared storage, choose the corresponding folder and grant PitahayaDS access.
 
 AI assisted with the implementation and generated the app icon. Device testing covered Mario Kart DS and loading a Dementium II save. If you report a problem, please include your device, game, renderer, and whether Potato mode was on.
-
-## What's new in 1.1
-
-- OpenGL reuses identical 3D frames, uploads shader constants only when they change, and lets Android discard temporary render attachments after drawing.
-- The renderer starts recurring display capture earlier and reads only the texture layers that contribute to composition.
-- Audio uses a short startup buffer and 1 ms fades when samples run out and resume.
-
-In repeated eight-second runs of Mario Kart DS's Figure-8 Circuit flyover on a Redmi Pad 2, Android presentation rose from 51.1 to 56.3–56.4 FPS at 3× OpenGL with Potato mode off.
 
 ## Building
 
