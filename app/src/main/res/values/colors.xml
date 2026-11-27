@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="colorPrimary">#97204F</color>
+    <color name="colorPrimaryDark">#73133C</color>
+    <color name="colorAccent">#A61D59</color>
+    <color name="colorOnPrimary">#fff</color>
+    <color name="colorOnSecondary">#fff</color>
+    <color name="colorSurface">#FFF8F2</color>
+    <color name="colorBackground">#FFF8F2</color>
+
+    <color name="textColorPrimary">#32182A</color>
+    <color name="textColorSecondary">#715566</color>
+
+    <color name="toolbarBackground">@color/colorPrimary</color>
+    <color name="switchThumbUnselected">#E4D6DF</color>
+
+    <color name="itemSelected">#AAA</color>
+
+    <color name="romConfigButtonDefault">#555</color>
+    <color name="romConfigButtonEnabled">#456D2C</color>
+    <color name="romConfigPrefSeparator">#E5D4DB</color>
+
+    <color name="buttonContrasted">#D000</color>
+    <color name="divider">#E6D5DD</color>
+
+    <color name="textLayoutEditor">@android:color/black</color>
+
+    <color name="navigationBarBackground">#F4E7ED</color>
+    <color name="prefSwitchRailColor">#80A61D59</color>
+    <color name="prefSwitchBackground">#FCCC</color>
+
+    <color name="melonMain">#A61D59</color>
+    <color name="melonDark">#49732F</color>
+
+    <color name="splashBackground">@color/pitahayaIconBackground</color>
+    <color name="splashToolbar">@color/colorPrimaryDark</color>
+
+    <color name="statusOk">#4A4</color>
+    <color name="statusWarn">#FF9800</color>
+    <color name="statusError">#D51F12</color>
+
+    <color name="white">#FFF</color>
+    <color name="pitahayaIconBackground">#341329</color>
+</resources>

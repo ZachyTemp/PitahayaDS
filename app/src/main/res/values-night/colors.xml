@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="colorPrimary">#392238</color>
+    <color name="colorPrimaryDark">#241624</color>
+    <color name="colorAccent">#FF87B4</color>
+    <color name="colorSurface">#2A1D2A</color>
+    <color name="colorBackground">#2A1D2A</color>
+
+    <color name="textColorPrimary">#FFF1F6</color>
+    <color name="textColorSecondary">#D8BECB</color>
+
+    <color name="toolbarBackground">@color/colorPrimary</color>
+    <color name="switchThumbUnselected">#AB95A4</color>
+
+    <color name="romConfigButtonDefault">#AAA</color>
+
+    <color name="navigationBarBackground">#2A1D2A</color>
+    <color name="prefSwitchRailColor">#80FF87B4</color>
+
+    <color name="buttonContrasted">#DFFF</color>
+    <color name="divider">#4B3649</color>
+
+    <color name="splashBackground">@color/pitahayaIconBackground</color>
+    <color name="splashToolbar">@color/colorPrimaryDark</color>
+</resources>
