@@ -18,12 +18,22 @@ PitahayaDS installs beside official melonDS. Its settings and controller mapping
 
 AI assisted with the implementation and generated the app icon. Device testing covered Mario Kart DS and loading a Dementium II save. If you report a problem, please include your device, game, renderer, and whether Potato mode was on.
 
+## Recent changes on main
+
+- OpenGL reuses identical 3D frames, uploads shader constants only when they change, and lets Android discard temporary render attachments after drawing.
+- The renderer starts recurring display capture earlier and reads only the texture layers that contribute to composition.
+- Audio uses a short startup buffer and 1 ms fades when samples run out and resume.
+
+In repeated eight-second runs of Mario Kart DS's Figure-8 Circuit flyover on a Redmi Pad 2, Android presentation rose from 51.1 to 56.3–56.4 FPS at 3× OpenGL with Potato mode off.
+
 ## Building
 
 ```sh
-git clone --branch v1.0 --recursive https://github.com/ZachyTemp/PitahayaDS.git
+git clone --recursive https://github.com/ZachyTemp/PitahayaDS.git
 cd PitahayaDS
 ```
+
+To build the 1.0 release source, add `--branch v1.0` to the clone command.
 
 Use JDK 21, Android SDK 36, Android Build Tools 36.0.0, Android NDK 28.0.13004108, and CMake 3.22.1. The source archive in the release includes the local signing configuration instructions. Build the ARM64 release with `./gradlew :app:assemblePlayStoreProdRelease` (use `gradlew.bat` on Windows). The APK is written to `app/build/outputs/apk/playStoreProd/release/`.
 
