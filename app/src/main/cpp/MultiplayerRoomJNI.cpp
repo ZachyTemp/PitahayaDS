@@ -27,6 +27,12 @@ JNIEXPORT jboolean JNICALL ROOM_METHOD(host)(JNIEnv *e, jobject, jstring b, jint
 JNIEXPORT jboolean JNICALL ROOM_METHOD(join)(JNIEnv *e, jobject, jstring a, jint p, jstring n, jstring proofs) {
     return Room::Join(utf8(e, a), p, utf8(e, n), utf8(e, proofs));
 }
+JNIEXPORT jboolean JNICALL ROOM_METHOD(joinLocal)(JNIEnv *e, jobject, jstring a, jint p, jstring n) {
+    return Room::JoinLocal(utf8(e, a), p, utf8(e, n));
+}
+JNIEXPORT jboolean JNICALL ROOM_METHOD(usesNetSync)(JNIEnv *, jobject) {
+    return Room::FrameSyncEnabled();
+}
 JNIEXPORT void JNICALL ROOM_METHOD(stop)(JNIEnv *, jobject) {
     Room::Stop();
 }

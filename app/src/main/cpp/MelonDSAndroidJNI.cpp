@@ -284,6 +284,58 @@ Java_me_magnum_melonds_MelonEmulator_startEmulation(JNIEnv* env, jobject thiz)
     started = true;
 }
 
+#ifdef PITAHAYA_NETSYNC_BENCHMARK
+// Called with the presentation lock held, after the surface callback returns.
+static void traceNetSyncPresentation(const Frame::NetSyncTiming& timing)
+{
+    if (!timing.readyNs)
+        return;
+
+    static u64 session = 0;
+    static u64 lastPress = 0;
+    static u64 windowStart = 0;
+    static u64 previousSubmission = 0;
+    static u64 worstGap = 0;
+    static u32 windowFrames = 0;
+    static u32 lastFrame = 0;
+    static u32 skippedFrames = 0;
+    const u64 now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (session != timing.session) {
+        session = timing.session;
+        lastPress = previousSubmission = worstGap = 0;
+        windowStart = now;
+        windowFrames = skippedFrames = 0;
+        lastFrame = timing.frameNumber;
+    }
+    if (timing.pressNs && timing.pressNs != lastPress) {
+        lastPress = timing.pressNs;
+        melonDS::Platform::Log(melonDS::Platform::LogLevel::Info,
+            "NetSync bench guest A input_frame=%u submitted_frame=%u sample_to_apply_us=%llu sample_to_submit_us=%llu\n",
+            timing.inputFrame, timing.frameNumber,
+            static_cast<unsigned long long>((timing.appliedNs - timing.pressNs) / 1000),
+            static_cast<unsigned long long>((now - timing.pressNs) / 1000));
+    }
+    skippedFrames += timing.frameNumber > lastFrame ? timing.frameNumber - lastFrame - 1 : 0;
+    lastFrame = timing.frameNumber;
+    if (previousSubmission)
+        worstGap = std::max(worstGap, now - previousSubmission);
+    previousSubmission = now;
+    ++windowFrames;
+    const u64 windowMs = (now - windowStart) / 1000000;
+    if (windowMs >= 1000) {
+        melonDS::Platform::Log(melonDS::Platform::LogLevel::Info,
+            "NetSync bench presentation frames=%u window_ms=%llu skipped=%u worst_gap_us=%llu frame=%u exchange_us=%u compute_us=%u queue_to_submit_us=%llu\n",
+            windowFrames, static_cast<unsigned long long>(windowMs), skippedFrames,
+            static_cast<unsigned long long>(worstGap / 1000), timing.frameNumber, timing.exchangeUs,
+            timing.computeUs, static_cast<unsigned long long>((now - timing.readyNs) / 1000));
+        windowStart = now;
+        windowFrames = skippedFrames = 0;
+        worstGap = 0;
+    }
+}
+#endif
+
 JNIEXPORT void JNICALL
 Java_me_magnum_melonds_MelonEmulator_presentFrame(JNIEnv* env, jobject thiz, jlong deadlineNs, jboolean redrawPreviousFrame, jobject renderFrameCallback)
 {
@@ -312,6 +364,10 @@ Java_me_magnum_melonds_MelonEmulator_presentFrame(JNIEnv* env, jobject thiz, jlo
     {
         env->CallVoidMethod(renderFrameCallback, renderFrameMethodId, true, jint{0},
                             reinterpret_cast<jlong>(presentationFrame->stagedPixels.get()));
+#ifdef PITAHAYA_NETSYNC_BENCHMARK
+        if (!presentationFrame->wasPresented)
+            traceNetSyncPresentation(presentationFrame->netSync);
+#endif
         presentationFrame->wasPresented = true;
         return;
     }
@@ -767,20 +823,12 @@ void* emulate(void*)
         if (frameTimeStep < 1)
             frameTimeStep = 1;
 
-        if (limitFps)
+        // ExchangeFrameInput already blocks a guest until the host publishes
+        // the next frame. A second local clock delays frames after jitter.
+        if (limitFps && !(nLines && melonDS::MultiplayerRoom::GuestUsesHostClock()))
         {
             const bool synchronizedPlay = melonDS::MultiplayerRoom::FrameSyncEnabled();
-            if (synchronizedPlay) {
-                const auto backlog = melonDS::MultiplayerRoom::GuestPlaybackBacklog();
-                if (backlog >= 3)
-                    frameTimeStep = 0;
-                else if (backlog)
-                    frameTimeStep *= 0.70;
-            }
-            if (synchronizedPlay && melonDS::MultiplayerRoom::ConsumeGuestPlaybackStart())
-                frameLimitError = 0;
-            else
-                frameLimitError += frameTimeStep - delay;
+            frameLimitError += frameTimeStep - delay;
             // Recover short bursts of network jitter while keeping the usual pacing for solo play.
             const auto maxLate = synchronizedPlay ? 3 * frameTimeStep : frameTimeStep;
             if (frameLimitError < -maxLate)

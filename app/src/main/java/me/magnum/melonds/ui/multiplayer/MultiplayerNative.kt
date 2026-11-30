@@ -8,6 +8,8 @@ internal object MultiplayerNative {
 
     external fun host(bindAddress: String, port: Int, playerName: String, proofs: String = ""): Boolean
     external fun join(address: String, port: Int, playerName: String, proofs: String = ""): Boolean
+    external fun joinLocal(address: String, port: Int, playerName: String): Boolean
+    external fun usesNetSync(): Boolean
     external fun stop()
     external fun peers(): Array<String>
     external fun isConnected(): Boolean

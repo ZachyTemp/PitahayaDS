@@ -5,6 +5,13 @@ cmake_minimum_required(VERSION 3.4.1)
 add_compile_definitions(MELONDS_GL_HEADER=<GLES3/gl32.h>)
 add_compile_definitions(EGL_EGLEXT_PROTOTYPES)
 
+if(PITAHAYA_NETSYNC_BENCHMARK STREQUAL "baseline" OR PITAHAYA_NETSYNC_BENCHMARK STREQUAL "dedicated")
+    add_compile_definitions(PITAHAYA_NETSYNC_BENCHMARK)
+endif()
+if(PITAHAYA_NETSYNC_BENCHMARK STREQUAL "dedicated")
+    add_compile_definitions(PITAHAYA_NETSYNC_DEDICATED)
+endif()
+
 set(CORE-LIB ../melonDS-android-lib)
 add_subdirectory(${CORE-LIB} ./melonDS-android-lib)
 include_directories(${CORE-LIB}/src/android)

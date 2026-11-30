@@ -36,13 +36,14 @@ internal class MultiplayerDialog(
     private var onlinePoll: Job? = null
     private var watchOnlineConnection: Job? = null
     private var wifiLatencyLock: WifiManager.WifiLock? = null
+    private var discoveryLock: WifiManager.MulticastLock? = null
     private var operation: Job? = null
     private var dialog: AlertDialog? = null
     private var game: Uri? = null
     private var roomDetails: String? = null
     private var copyValue: String? = null
     private var guestRestartDone = false
-    private var netSyncRoom = false
+    private var roomMenu: () -> Unit = ::show
     private var disposed = false
     private var paused = false
 
@@ -62,9 +63,9 @@ internal class MultiplayerDialog(
         if (MultiplayerNative.isConnected()) {
             showConnected()
         } else if (operation?.isActive == true) {
-            waiting("Waiting for the other player…")
+            waiting("Waiting for the other player…", roomMenu)
         } else {
-            options("Multiplayer", listOf("Same Wi-Fi or hotspot", "Online room")) { index ->
+            options("Multiplayer", listOf("Same Wi-Fi or hotspot", "Online room"), "Exit", { resume() }) { index ->
                 when (index) {
                     0 -> showLocal()
                     1 -> showOnline()
@@ -74,13 +75,14 @@ internal class MultiplayerDialog(
     }
 
     private fun showLocal() {
-        options("Same Wi-Fi or hotspot", listOf("Host room", "Join by IP address")) { index ->
+        options("Same Wi-Fi or hotspot", listOf("Host room", "Join by IP address"), "Back", ::show) { index ->
             if (index == 0) {
-                begin("Opening the local room…") {
+                begin("Opening the local room…", ::showLocal) {
+                    requestLowLatencyWifi()
                     val addresses = withContext(Dispatchers.IO) {
                         localIPv4Addresses().ifEmpty { throw IOException("Connect to Wi-Fi or enable your hotspot first.") }
                     }
-                    if (!withContext(Dispatchers.IO) { MultiplayerNative.host("0.0.0.0", MultiplayerNative.PORT, "Host") }) {
+                    if (!withContext(Dispatchers.IO) { MultiplayerNative.host("0.0.0.0", MultiplayerNative.PORT, "Host", "NetSync:") }) {
                         throw IOException("Couldn’t open the local multiplayer port.")
                     }
                     val addressesText = addresses.joinToString("\n")
@@ -88,14 +90,15 @@ internal class MultiplayerDialog(
                 }
             } else {
                 prompt("Join local room", "Enter the host’s IP address. Both devices should be on the same Wi-Fi network or hotspot.",
-                    "Host IP address", 15, "Connect") { text ->
+                    "Host IP address", 15, "Connect", ::showLocal) { text ->
                     val address = ipv4(text)
                     if (address == null) {
-                        problem("Enter a valid IPv4 address.")
+                        problem("Enter a valid IPv4 address.", ::showLocal)
                     } else {
-                        begin("Connecting to $address…") {
-                            if (!withContext(Dispatchers.IO) { MultiplayerNative.join(address, MultiplayerNative.PORT, "Guest") }) {
-                                throw IOException("Couldn’t reach the host. Check the IP address and make sure the host room is open.")
+                        begin("Connecting to $address…", ::showLocal) {
+                            requestLowLatencyWifi()
+                            if (!withContext(Dispatchers.IO) { MultiplayerNative.join(address, MultiplayerNative.PORT, "Guest", "NetSync:") }) {
+                                throw IOException("Couldn’t reach the host. Check the IP address and leave the host’s room open while joining.")
                             }
                             ready("Connected to $address")
                         }
@@ -106,27 +109,28 @@ internal class MultiplayerDialog(
     }
 
     private fun showOnline() {
-        options("Online multiplayer", listOf("Host online room", "Join by room code", "Host with a forwarded port")) { index ->
+        options("Online multiplayer", listOf("Host online room", "Join by room code"), "Back", ::show) { index ->
             when (index) {
-                0 -> begin("Finding your internet address…") {
+                0 -> begin("Finding your internet address…", ::showOnline) {
                     requestLowLatencyWifi()
+                    requestWifiDiscovery()
                     val endpoint = prepareInternet()
                     val room = online.create(endpoint.first, endpoint.second)
                     hostedRoom = room
                     if (!withContext(Dispatchers.IO) { MultiplayerNative.hostPrepared("Host", online.proofs(room)) }) {
                         throw IOException("Couldn’t open the online game socket.")
                     }
-                    netSyncRoom = true
                     pollForGuest(room)
                     ready("Room code ${room.code}", room.code)
                 }
-                1 -> prompt("Join online room", "Enter the code from the host.", "Room code", 15, "Connect") { text ->
+                1 -> prompt("Join online room", "Enter the code from the host.", "Room code", 15, "Connect", ::showOnline) { text ->
                     val code = online.parseCode(text)
                     if (code == null) {
-                        problem("Enter the six-letter room word from the host.")
+                        problem("Enter the six-letter room word from the host.", ::showOnline)
                     } else {
-                        begin("Connecting to online room…") {
+                        begin("Connecting to online room…", ::showOnline) {
                             requestLowLatencyWifi()
+                            requestWifiDiscovery()
                             val endpoint = withContext(Dispatchers.IO) {
                                 publicEndpoint(MultiplayerNative.prepareInternet("0.0.0.0", 0, STUN_SERVER, STUN_PORT))
                             }
@@ -136,30 +140,7 @@ internal class MultiplayerDialog(
                             } else {
                                 withContext(Dispatchers.IO) { MultiplayerNative.joinPrepared(room.address, room.port, "Guest", online.proofs(room)) }
                             }
-                            if (!connected) throw IOException("The room exists, but the game connection failed. Try a forwarded UDP port on the host’s network.")
-                            netSyncRoom = true
-                            ready("Room code ${room.code}", room.code)
-                        }
-                    }
-                }
-                2 -> prompt(
-                    "Host with a forwarded port",
-                    "Forward a UDP port to this Android device, then enter your public IPv4 address and that port.",
-                    "Public IPv4 address and port", 21, "Host room",
-                ) { text ->
-                    val endpoint = publicEndpoint(text)
-                    if (endpoint == null) {
-                        problem("Enter the public address in IPv4:port format.")
-                    } else {
-                        begin("Creating an online room…") {
-                            requestLowLatencyWifi()
-                            val room = online.create(endpoint.first, endpoint.second)
-                            hostedRoom = room
-                            if (!withContext(Dispatchers.IO) { MultiplayerNative.host("0.0.0.0", endpoint.second, "Host", online.proofs(room)) }) {
-                                throw IOException("Couldn’t open that UDP port on this device.")
-                            }
-                            netSyncRoom = true
-                            pollForGuest(room)
+                            if (!connected) throw IOException("The room code worked, but the devices couldn’t reach each other. If they’re on the same Wi-Fi or hotspot, use Same Wi-Fi or hotspot.")
                             ready("Room code ${room.code}", room.code)
                         }
                     }
@@ -170,10 +151,11 @@ internal class MultiplayerDialog(
 
     private suspend fun prepareInternet(): Pair<String, Int> {
         val endpoint = withContext(Dispatchers.IO) {
-            MultiplayerNative.prepareInternet("0.0.0.0", 0, STUN_SERVER, STUN_PORT)
+            MultiplayerNative.prepareInternet("0.0.0.0", MultiplayerNative.PORT, STUN_SERVER, STUN_PORT)
+                ?: MultiplayerNative.prepareInternet("0.0.0.0", 0, STUN_SERVER, STUN_PORT)
         }
         return publicEndpoint(endpoint)
-            ?: throw IOException("Couldn’t find an internet address for this connection. Try hosting with a forwarded UDP port.")
+            ?: throw IOException("Couldn’t find an internet address for this connection.")
     }
 
     private fun publicEndpoint(value: String?): Pair<String, Int>? {
@@ -203,8 +185,9 @@ internal class MultiplayerDialog(
         }
     }
 
-    private fun begin(message: String, task: suspend () -> Unit) {
-        waiting(message)
+    private fun begin(message: String, back: () -> Unit, task: suspend () -> Unit) {
+        roomMenu = back
+        waiting(message, back)
         operation = scope.launch {
             try {
                 task()
@@ -213,7 +196,7 @@ internal class MultiplayerDialog(
             } catch (e: Exception) {
                 stopSession(cancelOperation = false)
                 val message = e.localizedMessage ?: "Couldn’t connect to the room."
-                if (paused && !disposed) problem(message)
+                if (paused && !disposed) problem(message, back)
                 else if (!disposed) Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
             }
         }
@@ -223,7 +206,7 @@ internal class MultiplayerDialog(
         if (disposed) return
         roomDetails = details
         copyValue = copy
-        if (wifiLatencyLock != null) {
+        if (wifiLatencyLock != null || discoveryLock != null) {
             watchOnlineConnection = scope.launch {
                 while (MultiplayerNative.isConnected()) delay(1000)
                 releaseLowLatencyWifi()
@@ -235,13 +218,13 @@ internal class MultiplayerDialog(
     private fun showConnected() {
         val peers = MultiplayerNative.peers()
         val detail = roomDetails ?: "Local multiplayer room"
-        val needsRestart = (netSyncRoom || MultiplayerNative.localPlayerId() > 0) && !guestRestartDone
+        val needsRestart = !guestRestartDone
+        val back = { stopSession(); roomMenu() }
         val message = buildString {
             append(detail)
             if (peers.isNotEmpty()) append("\n\nPlayers · ${peers.size}")
             if (needsRestart) {
-                append(if (netSyncRoom) "\n\nStart NetSync on both devices to exchange temporary save copies. Your solo save will be restored when the session ends."
-                    else "\n\nRestart the game to join with your own DS wireless identity. Then open multiplayer inside the game.")
+                append("\n\nOpen the same ROM on both devices, then start NetSync on each. Each player uses a temporary copy of their own save.")
             } else {
                 append("\n\nContinue, then open multiplayer inside the DS game.")
             }
@@ -249,17 +232,27 @@ internal class MultiplayerDialog(
         present(AlertDialog.Builder(activity)
             .setTitle("Multiplayer room")
             .setMessage(message)
-            .setPositiveButton(if (needsRestart && netSyncRoom) "Start NetSync" else if (needsRestart) "Restart game" else "Continue") { _, _ ->
+            .setPositiveButton(if (needsRestart) "Start NetSync" else "Continue") { _, _ ->
                 if (needsRestart) guestRestartDone = true
                 resume(needsRestart)
             }
-            .setNegativeButton("Leave room") { _, _ -> stopSession(); resume() }
+            .setNegativeButton("Back") { _, _ -> back() }
             .apply { if (copyValue != null) setNeutralButton("Copy", null) }
-            .setOnCancelListener {
-                if (needsRestart) stopSession()
-                resume()
-            }
+            .setOnCancelListener { back() }
             .create()).apply {
+            if (needsRestart && peers.size < 2) {
+                val roomDialog = this
+                getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
+                scope.launch {
+                    while (roomDialog.isShowing && MultiplayerNative.isConnected()) {
+                        delay(250)
+                        if (roomDialog.isShowing && MultiplayerNative.peers().size == 2) {
+                            showConnected()
+                            break
+                        }
+                    }
+                }
+            }
             copyValue?.let { value ->
                 getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
                     activity.getSystemService(ClipboardManager::class.java)
@@ -270,16 +263,16 @@ internal class MultiplayerDialog(
         }
     }
 
-    private fun options(title: String, options: List<String>, selected: (Int) -> Unit) {
+    private fun options(title: String, options: List<String>, backLabel: String, back: () -> Unit, selected: (Int) -> Unit) {
         present(AlertDialog.Builder(activity)
             .setTitle(title)
             .setItems(options.toTypedArray()) { _, index -> selected(index) }
-            .setNegativeButton(android.R.string.cancel) { _, _ -> resume() }
-            .setOnCancelListener { resume() }
+            .setNegativeButton(backLabel) { _, _ -> back() }
+            .setOnCancelListener { back() }
             .create())
     }
 
-    private fun prompt(title: String, description: String, hint: String, max: Int, confirm: String, chosen: (String) -> Unit) {
+    private fun prompt(title: String, description: String, hint: String, max: Int, confirm: String, back: () -> Unit, chosen: (String) -> Unit) {
         val container = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             val padding = (24 * resources.displayMetrics.density).toInt()
@@ -297,26 +290,26 @@ internal class MultiplayerDialog(
             .setMessage(description)
             .setView(container)
             .setPositiveButton(confirm) { _, _ -> chosen(text.text.toString().trim()) }
-            .setNegativeButton(android.R.string.cancel) { _, _ -> resume() }
-            .setOnCancelListener { resume() }
+            .setNegativeButton("Back") { _, _ -> back() }
+            .setOnCancelListener { back() }
             .create())
     }
 
-    private fun waiting(message: String) {
+    private fun waiting(message: String, back: () -> Unit) {
         present(AlertDialog.Builder(activity)
             .setTitle("Multiplayer")
             .setMessage(message)
-            .setNegativeButton(android.R.string.cancel) { _, _ -> stopSession(); resume() }
-            .setOnCancelListener { stopSession(); resume() }
+            .setNegativeButton("Back") { _, _ -> stopSession(); back() }
+            .setOnCancelListener { stopSession(); back() }
             .create())
     }
 
-    private fun problem(message: String) {
+    private fun problem(message: String, back: () -> Unit) {
         present(AlertDialog.Builder(activity)
             .setTitle("Multiplayer")
             .setMessage(message)
-            .setPositiveButton(android.R.string.ok) { _, _ -> resume() }
-            .setOnCancelListener { resume() }
+            .setPositiveButton("Back") { _, _ -> back() }
+            .setOnCancelListener { back() }
             .create())
     }
 
@@ -344,7 +337,19 @@ internal class MultiplayerDialog(
         }
     }
 
+    private fun requestWifiDiscovery() {
+        if (discoveryLock != null) return
+        val manager = activity.applicationContext.getSystemService(WifiManager::class.java) ?: return
+        try {
+            discoveryLock = manager.createMulticastLock("PitahayaDS:RoomDiscovery").apply { acquire() }
+        } catch (error: SecurityException) {
+            android.util.Log.w("PitahayaDS", "Wi-Fi discovery lock unavailable", error)
+        }
+    }
+
     private fun releaseLowLatencyWifi() {
+        discoveryLock?.release()
+        discoveryLock = null
         wifiLatencyLock?.release()
         wifiLatencyLock = null
     }
@@ -365,7 +370,6 @@ internal class MultiplayerDialog(
         roomDetails = null
         copyValue = null
         guestRestartDone = false
-        netSyncRoom = false
     }
 
     override fun close() {

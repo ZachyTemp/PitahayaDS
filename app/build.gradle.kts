@@ -10,6 +10,11 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
+val netSyncBenchmark = providers.gradleProperty("pitahayaNetSyncBenchmark").orNull
+require(netSyncBenchmark == null || netSyncBenchmark in setOf("baseline", "dedicated")) {
+    "pitahayaNetSyncBenchmark must be baseline or dedicated"
+}
+
 android {
     signingConfigs {
         create("release") {
@@ -25,11 +30,11 @@ android {
     compileSdk = AppConfig.compileSdkVersion
     ndkVersion = AppConfig.ndkVersion
     defaultConfig {
-        applicationId = "io.github.zachytemp.pitahayads"
+        applicationId = "io.github.zachytemp.pitahayads" + if (netSyncBenchmark == null) "" else ".netbench"
         minSdk = AppConfig.minSdkVersion
         targetSdk = AppConfig.targetSdkVersion
         versionCode = AppConfig.versionCode
-        versionName = AppConfig.versionName
+        versionName = AppConfig.versionName + (netSyncBenchmark?.let { "-netsync-$it" } ?: "")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters.add("arm64-v8a")
@@ -37,6 +42,7 @@ android {
         externalNativeBuild {
             cmake {
                 cppFlags("-std=c++17 -Wno-write-strings")
+                arguments("-DPITAHAYA_NETSYNC_BENCHMARK=${netSyncBenchmark.orEmpty()}")
             }
         }
         vectorDrawables.useSupportLibrary = true
@@ -49,7 +55,7 @@ android {
         getByName("release") {
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = signingConfigs.getByName(if (netSyncBenchmark == null) "release" else "debug")
         }
         getByName("debug") {
             applicationIdSuffix = ".dev"
