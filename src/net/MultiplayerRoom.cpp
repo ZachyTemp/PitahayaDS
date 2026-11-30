@@ -772,9 +772,11 @@ class Room final : public MPInterface {
         }
         if (e.type != ENET_EVENT_TYPE_RECEIVE)
             return;
-        if (e.peer == peer && e.packet->dataLength && e.packet->dataLength <= 4096) {
-            auto *d = e.packet->data;
-            size_t n = e.packet->dataLength;
+        const auto* d = e.packet->data;
+        const size_t n = e.packet->dataLength;
+        const bool bootSave = announced && frameSync && e.channelID == 0 &&
+                              n >= 9 && n <= MaxBootSave + 9 && d[0] == SyncBoot;
+        if (e.peer == peer && n && (n <= 4096 || bootSave)) {
             if (e.channelID == 0)
                 control(d, n);
             else if (e.channelID == 1 && announced) {
