@@ -170,6 +170,7 @@ void GPU3D::ResetRenderingState() noexcept
 {
     ++RenderRevision;
     RenderNumPolygons = 0;
+    PendingRenderSort = 0;
 
     RenderDispCnt = 0;
     RenderAlphaRef = 0;
@@ -511,6 +512,11 @@ void GPU3D::DoSavestate(Savestate* file) noexcept
         CurPolygonRAM = &PolygonRAM[CurRAMBank ? 2048 : 0];
     }
 
+    // Keep saved polygon order independent of whether this console was visible.
+    if (file->Saving)
+        SortRenderPolygons();
+    else
+        PendingRenderSort = 0;
     file->Var32(&RenderNumPolygons);
     if (file->Saving)
     {
@@ -1092,7 +1098,18 @@ void GPU3D::SubmitPolygon() noexcept
 
     // clipping
 
-    nverts = ClipPolygon<true>(*this, clippedvertices, nverts, clipstart);
+    // Submitted and reused vertices already have their color fraction rounded.
+    // A polygon entirely inside the clip volume needs no intersections or copies.
+    bool needsClip = false;
+    for (int i = clipstart; i < nverts && !needsClip; ++i)
+    {
+        const auto& pos = clippedvertices[i].Position;
+        const s64 lo = -static_cast<s64>(pos[3]);
+        needsClip = pos[0] < lo || pos[0] > pos[3] || pos[1] < lo || pos[1] > pos[3] ||
+                    pos[2] < lo || pos[2] > pos[3];
+    }
+    if (needsClip)
+        nverts = ClipPolygon<true>(*this, clippedvertices, nverts, clipstart);
     if (nverts == 0)
     {
         LastStripPolygon = NULL;
@@ -1150,9 +1167,8 @@ void GPU3D::SubmitPolygon() noexcept
         vtx->FinalPosition[0] = posX & 0x1FF;
         vtx->FinalPosition[1] = posY & 0xFF;
 
-        // hi-res positions
-        // to consider: only do this when using the GL renderer? apply the aforementioned quirk to this?
-        if (w != 0)
+        // NetSync always uses software rendering and consumes only native positions.
+        if (w != 0 && !NDS.GPU.NetSync)
         {
             posX = ((((s64)(vtx->Position[0] + w) * Viewport[4]) << 4) / (((s64)w) << 1)) + (Viewport[0] << 4);
             posY = ((((s64)(-vtx->Position[1] + w) * Viewport[5]) << 4) / (((s64)w) << 1)) + (Viewport[3] << 4);
@@ -2465,6 +2481,13 @@ bool YSort(Polygon* a, Polygon* b)
     return a->SortKey < b->SortKey;
 }
 
+void GPU3D::SortRenderPolygons() noexcept
+{
+    if (PendingRenderSort > 1)
+        std::stable_sort(RenderPolygonRAM.begin(), RenderPolygonRAM.begin() + PendingRenderSort, YSort);
+    PendingRenderSort = 0;
+}
+
 void GPU3D::VBlank() noexcept
 {
     if (GeometryEnabled)
@@ -2473,6 +2496,7 @@ void GPU3D::VBlank() noexcept
         {
             if (FlushRequest)
             {
+                PendingRenderSort = 0;
                 if (NumPolygons)
                 {
                     // separate translucent polygons from opaque ones
@@ -2487,11 +2511,9 @@ void GPU3D::VBlank() noexcept
                             RenderPolygonRAM[io++] = poly;
                     }
 
-                    // apply Y-sorting
-
-                    std::stable_sort(RenderPolygonRAM.begin(),
-                        RenderPolygonRAM.begin() + ((FlushAttributes & 0x1) ? NumOpaquePolygons : NumPolygons),
-                        YSort);
+                    PendingRenderSort = (FlushAttributes & 0x1) ? NumOpaquePolygons : NumPolygons;
+                    if (!NDS.GPU.NetSync || !NDS.GPU.SkipRender || IsRendererAccelerated())
+                        SortRenderPolygons();
                 }
 
                 RenderNumPolygons = NumPolygons;
@@ -2547,6 +2569,9 @@ void GPU3D::VBlank() noexcept
 
 void GPU3D::VCount215(GPU& gpu) noexcept
 {
+    // The hidden software renderer needs polygon order only when the game captures it.
+    if (PendingRenderSort && (!gpu.SkipRender || (gpu.GPU2D_A.CaptureCnt & (1u << 31))))
+        SortRenderPolygons();
     CurrentRenderer->RenderFrame(gpu);
 }
 

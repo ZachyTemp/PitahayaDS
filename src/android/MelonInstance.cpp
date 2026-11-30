@@ -16,6 +16,7 @@
 #include "GPU3D_OpenGL.h"
 #include "MelonDS.h"
 #include "MelonInstance.h"
+#include "net/MarioKartRaceLink.h"
 #include "net/MultiplayerRoom.h"
 #include "NDS.h"
 #include "NDSCart.h"
@@ -291,6 +292,14 @@ public:
 };
 }
 
+#ifdef PITAHAYA_NETSYNC_BENCHMARK
+static u64 netSyncBenchmarkTime()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+#endif
+
 void MelonInstance::preferNetSyncPerformanceCores()
 {
     cpu_set_t allowed;
@@ -321,6 +330,35 @@ void MelonInstance::preferNetSyncPerformanceCores()
     if (CPU_COUNT(&performance) < 2)
         return;
 
+#ifdef PITAHAYA_NETSYNC_DEDICATED
+    CPU_ZERO(&syncPrimaryAffinity);
+    int first = -1;
+    int second = -1;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, &performance))
+            continue;
+        if (first < 0)
+            first = cpu;
+        else {
+            second = cpu;
+            break;
+        }
+    }
+    const int primary = syncSlot == 0 ? first : second;
+    const int replica = syncSlot == 0 ? second : first;
+    cpu_set_t replicaAffinity;
+    CPU_ZERO(&replicaAffinity);
+    CPU_SET(replica, &replicaAffinity);
+    // The worker inherits the caller's affinity when it is created.
+    if (sched_setaffinity(0, sizeof(replicaAffinity), &replicaAffinity) == 0) {
+        syncAffinityThread = gettid();
+        syncPreviousAffinity = allowed;
+        CPU_SET(primary, &syncPrimaryAffinity);
+        Log(LogLevel::Info, "NetSync bench requested primary CPU %d, replica CPU %d\n", primary, replica);
+        return;
+    }
+    Log(LogLevel::Warn, "NetSync bench could not assign a replica CPU; using the shared core policy\n");
+#endif
     if (sched_setaffinity(0, sizeof(performance), &performance) == 0) {
         syncAffinityThread = gettid();
         syncPreviousAffinity = allowed;
@@ -379,6 +417,7 @@ bool MelonInstance::startFrameSync()
             return false;
         auto core = std::make_unique<NDS>(std::move(args), this);
         core->GPU.NetSync = true;
+        static_cast<SoftRenderer&>(core->GPU.GetRenderer3D()).SetPairedScanlines(marioKart);
         core->GPU.SkipRender = i != slot;
         core->GPU.SkipHiddenDisplay = i != slot && marioKart;
         if (i != slot)
@@ -389,8 +428,15 @@ bool MelonInstance::startFrameSync()
 
     syncRomHash = romHash ? romHash : 1;
     syncFrame = 0;
-    frameOpen = {};
-    localRadio = std::make_unique<DeterministicMP>();
+    kartLinkActive = false;
+    kartLinkEligible = std::memcmp(source->GetHeader().GameCode, "AMCE", 4) == 0 &&
+                       MultiplayerRoom::HasMarioKartRaceLinkPeer();
+#ifdef PITAHAYA_NETSYNC_BENCHMARK
+    syncTraceSession = netSyncBenchmarkTime();
+    syncTracePress = syncTraceApplied = 0;
+    syncTraceInputFrame = 0;
+#endif
+    localRadio = std::make_unique<NetSyncFrameRunner>(*cores[0], *cores[1]);
     ScopedLocalRadio radio(localRadio.get());
     {
         std::lock_guard lock(audioCoreMutex);
@@ -425,6 +471,20 @@ bool MelonInstance::startFrameSync()
     currentRenderer = Renderer::Software;
     isRenderConfigurationDirty = false;
     preferNetSyncPerformanceCores();
+    if (!localRadio->Start()) {
+        stopFrameSync();
+        return false;
+    }
+#ifdef PITAHAYA_NETSYNC_DEDICATED
+    if (syncAffinityThread && CPU_COUNT(&syncPrimaryAffinity)) {
+        if (sched_setaffinity(0, sizeof(syncPrimaryAffinity), &syncPrimaryAffinity) == 0)
+            Log(LogLevel::Info, "NetSync bench dedicated emulation cores active\n");
+        else {
+            restoreNetSyncAffinity();
+            Log(LogLevel::Warn, "NetSync bench could not assign the primary CPU\n");
+        }
+    }
+#endif
     MultiplayerRoom::SetFrameInputReader([](void* context) {
         return static_cast<const MelonInstance*>(context)->readLocalFrameInput();
     }, this);
@@ -437,6 +497,7 @@ void MelonInstance::stopFrameSync()
     if (!parkedNds)
         return;
     MultiplayerRoom::SetFrameInputReader(nullptr, nullptr);
+    localRadio->Stop();
     {
         ScopedLocalRadio radio(localRadio.get());
         std::lock_guard lock(audioCoreMutex);
@@ -452,6 +513,7 @@ void MelonInstance::stopFrameSync()
         parkedNds = nullptr;
     }
     localRadio.reset();
+    kartLinkActive = kartLinkEligible = false;
     restoreNetSyncAffinity();
     isRenderConfigurationDirty = true;
 }
@@ -472,44 +534,70 @@ void MelonInstance::applyFrameInput(NDS& core, const MultiplayerRoom::FrameInput
         core.ReleaseScreen();
 }
 
-u32 MelonInstance::runSynchronizedFrame(const std::array<MultiplayerRoom::FrameInput, 2>& inputs)
+bool MelonInstance::prepareKartLinkControl(u32& control)
+{
+    if (kartLinkActive)
+        return MarioKartRaceLink::OutgoingControl(*nds, control);
+    if (!kartLinkEligible)
+        return true;
+    // Both replicas are idle between calls to AdvanceFrame. Probe their own
+    // game state and instructions before offering an authoritative handoff.
+    for (unsigned i = 0; i < syncCores.size(); ++i) {
+        NDS::Current = syncCores[i].get();
+        if (!MarioKartRaceLink::Ready(*syncCores[i], i)) {
+            NDS::Current = nds;
+            return true;
+        }
+    }
+    NDS::Current = nds;
+    if (MarioKartRaceLink::Aligned(*syncCores[0], *syncCores[1]) &&
+        MarioKartRaceLink::OutgoingControl(*nds, control))
+        MultiplayerRoom::OfferMarioKartRaceLink(syncFrame, control);
+    return true;
+}
+
+u32 MelonInstance::runSynchronizedFrame(const std::array<MultiplayerRoom::FrameInput, 2>& inputs,
+                                        bool startKartLink, const std::array<u32, 2>& kartControls)
 {
     ScopedLocalRadio radio(localRadio.get());
     u32 lines = 263;
+    if (startKartLink) {
+        localRadio->Stop();
+        NDS::Current = nds;
+        kartLinkActive = MarioKartRaceLink::Begin(*nds, syncSlot);
+        if (!kartLinkActive) {
+            MultiplayerRoom::Stop();
+            return 0;
+        }
+        // Paired rows already reduce the raster cost. Present new track geometry
+        // every frame even if the solo profile enables alternate-frame 3D.
+        static_cast<SoftRenderer&>(nds->GPU.GetRenderer3D()).SetHalfRate3D(false);
+        Log(LogLevel::Info, "Mario Kart switched to one DS per player at frame %u\n", syncFrame);
+    }
+    if (kartLinkActive) {
+        if (!nds->IsRunning() || !MarioKartRaceLink::Apply(*nds, inputs, kartControls)) {
+            MultiplayerRoom::Stop();
+            return 0;
+        }
+        applyFrameInput(*nds, inputs[syncSlot]);
+        if (startKartLink) {
+            if (!MarioKartRaceLink::AdvanceFirstFrame(*nds, syncSlot, lines)) {
+                MultiplayerRoom::Stop();
+                return 0;
+            }
+        } else {
+            lines = nds->RunFrame();
+        }
+        ++syncFrame;
+        return lines;
+    }
     for (int i = 0; i < 2; ++i) {
         auto& core = *syncCores[i];
         NDS::Current = &core;
         applyFrameInput(core, inputs[i]);
-        if (!frameOpen[i]) {
-            core.BeginFrame();
-            frameOpen[i] = true;
-        }
     }
-    constexpr u64 sliceCycles = 1072;
-    bool primaryFinished = false;
-    while (!primaryFinished) {
-        if (!syncCores[0]->IsRunning() || !syncCores[1]->IsRunning()) {
-            MultiplayerRoom::Stop();
-            break;
-        }
-        const u64 target = std::min(syncCores[0]->GetSysTimestamp(),
-                                    syncCores[1]->GetSysTimestamp()) + sliceCycles;
-        for (int i = 0; i < 2; ++i) {
-            auto& core = *syncCores[i];
-            if (core.RunSlice(target)) {
-                const auto count = core.EndFrame();
-                if (i == syncSlot)
-                    lines = count;
-                if (i == 0) {
-                    frameOpen[0] = false;
-                    primaryFinished = true;
-                } else {
-                    core.BeginFrame();
-                    core.RunSlice(target);
-                }
-            }
-        }
-    }
+    if (!localRadio->AdvanceFrame(syncSlot, lines))
+        MultiplayerRoom::Stop();
     syncFrame++;
     NDS::Current = nds;
     return lines;
@@ -548,15 +636,40 @@ u32 MelonInstance::runFrame()
     if (syncStartRequested.exchange(false) && MultiplayerRoom::FrameSyncEnabled() && !parkedNds) {
         if (!startFrameSync()) {
             MultiplayerRoom::Stop();
-            Log(LogLevel::Error, "NetSync requires a Nintendo DS game\n");
+            Log(LogLevel::Error, "Could not start both multiplayer consoles or exchange their saves\n");
         }
     }
     if (parkedNds && (!MultiplayerRoom::FrameSyncEnabled() || (syncFrame > 0 && MultiplayerRoom::Peers().size() != 2)))
         stopFrameSync();
     std::array<MultiplayerRoom::FrameInput, 2> syncInputs;
-    if (parkedNds && !MultiplayerRoom::ExchangeFrameInput(syncFrame, syncRomHash, {}, syncInputs))
-        return 0;
+    u64* guestPressOutput = nullptr;
+#ifdef PITAHAYA_NETSYNC_BENCHMARK
+    const u64 exchangeStart = parkedNds ? netSyncBenchmarkTime() : 0;
+    u64 guestPress = 0;
+    if (parkedNds)
+        guestPressOutput = &guestPress;
+#endif
+    bool startKartLink = false;
+    u32 localKartControl = 0;
+    std::array<u32, 2> kartControls{};
+    if (parkedNds) {
+        if (!prepareKartLinkControl(localKartControl)) {
+            MultiplayerRoom::Stop();
+            return 0;
+        }
+        if (!MultiplayerRoom::ExchangeFrameInput(syncFrame, syncRomHash, {}, syncInputs, guestPressOutput,
+                &startKartLink, localKartControl, &kartControls))
+            return 0;
+    }
+#ifdef PITAHAYA_NETSYNC_BENCHMARK
+    const u64 exchangeEnd = parkedNds ? netSyncBenchmarkTime() : 0;
+    if (guestPress) {
+        syncTracePress = guestPress;
+        syncTraceInputFrame = syncFrame + 1;
+    }
+#endif
     const bool useLocalMultiplayerGraphics = MultiplayerRoom::IsConnected() && !MultiplayerRoom::FrameSyncEnabled();
+    nds->SetLocalWirelessTiming(useLocalMultiplayerGraphics && nds->ConsoleType == 0);
     if (localMultiplayerGraphics != useLocalMultiplayerGraphics) {
         localMultiplayerGraphics = useLocalMultiplayerGraphics;
         isRenderConfigurationDirty = true;
@@ -589,6 +702,9 @@ u32 MelonInstance::runFrame()
     }
 
     Frame* renderFrame = frameQueue.getRenderFrame();
+#ifdef PITAHAYA_NETSYNC_BENCHMARK
+    renderFrame->netSync = {};
+#endif
     const bool isRendererAccelerated = nds->GPU.GetRenderer3D().Accelerated;
     renderFrame->staged = parkedNds && !isRendererAccelerated;
 
@@ -631,7 +747,19 @@ u32 MelonInstance::runFrame()
         nds->GPU.GetRenderer3D().SetOutputTexture(backBuffer, renderFrame->frameTexture);
     }
 
-    u32 nLines = parkedNds ? runSynchronizedFrame(syncInputs) : nds->RunFrame();
+#ifdef PITAHAYA_NETSYNC_BENCHMARK
+    const u64 computeStart = parkedNds ? netSyncBenchmarkTime() : 0;
+    if (guestPress)
+        syncTraceApplied = computeStart;
+#endif
+    u32 nLines = parkedNds ? runSynchronizedFrame(syncInputs, startKartLink, kartControls) : nds->RunFrame();
+#ifdef PITAHAYA_NETSYNC_BENCHMARK
+    if (computeStart) {
+        renderFrame->netSync = {syncTraceSession, 0, syncTracePress, syncTraceApplied,
+            syncTraceInputFrame, syncFrame, static_cast<u32>((exchangeEnd - exchangeStart) / 1000),
+            static_cast<u32>((netSyncBenchmarkTime() - computeStart) / 1000)};
+    }
+#endif
     if (!parkedNds)
         retroAchievementsManager->FrameUpdate();
 
@@ -661,6 +789,10 @@ u32 MelonInstance::runFrame()
             renderFrame->renderFence = eglCreateSyncKHR(currentDisplay, EGL_SYNC_FENCE_KHR, nullptr);
             glFlush();
         }
+#ifdef PITAHAYA_NETSYNC_BENCHMARK
+        if (renderFrame->netSync.session)
+            renderFrame->netSync.readyNs = netSyncBenchmarkTime();
+#endif
         frameQueue.pushRenderedFrame(renderFrame);
     }
     else
@@ -704,7 +836,7 @@ void MelonInstance::touchScreen(u16 x, u16 y)
     std::lock_guard lock(audioCoreMutex);
     touchInput = 0x10000u | (std::min<u16>(y, 191) << 8) | std::min<u16>(x, 255);
     if (!parkedNds) nds->TouchScreen(x, y);
-    else if (syncSlot == 1) MultiplayerRoom::SendGuestInputChanged(readLocalFrameInput());
+    else MultiplayerRoom::SendLocalInputChanged(readLocalFrameInput());
 }
 
 void MelonInstance::releaseScreen()
@@ -712,7 +844,7 @@ void MelonInstance::releaseScreen()
     std::lock_guard lock(audioCoreMutex);
     touchInput = 0;
     if (!parkedNds) nds->ReleaseScreen();
-    else if (syncSlot == 1) MultiplayerRoom::SendGuestInputChanged(readLocalFrameInput());
+    else MultiplayerRoom::SendLocalInputChanged(readLocalFrameInput());
 }
 
 void MelonInstance::pressKey(u32 key)
@@ -727,7 +859,7 @@ void MelonInstance::pressKey(u32 key)
     {
         inputMask &= ~(1 << key);
         if (!parkedNds) nds->SetKeyMask(inputMask);
-        else if (syncSlot == 1) MultiplayerRoom::SendGuestInputChanged(readLocalFrameInput());
+        else MultiplayerRoom::SendLocalInputChanged(readLocalFrameInput());
     }
 }
 
@@ -743,7 +875,7 @@ void MelonInstance::releaseKey(u32 key)
     {
         inputMask |= (1 << key);
         if (!parkedNds) nds->SetKeyMask(inputMask);
-        else if (syncSlot == 1) MultiplayerRoom::SendGuestInputChanged(readLocalFrameInput());
+        else MultiplayerRoom::SendLocalInputChanged(readLocalFrameInput());
     }
 }
 

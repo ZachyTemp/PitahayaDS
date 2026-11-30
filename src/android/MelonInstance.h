@@ -5,7 +5,7 @@
 #include <sched.h>
 #include <string>
 #include <mutex>
-#include "net/DeterministicMP.h"
+#include "net/NetSyncFrameRunner.h"
 #include "net/MultiplayerRoom.h"
 #include "Args.h"
 #include "Configuration.h"
@@ -78,7 +78,9 @@ private:
     void updateRenderer();
     bool startFrameSync();
     void stopFrameSync();
-    u32 runSynchronizedFrame(const std::array<MultiplayerRoom::FrameInput, 2>& inputs);
+    u32 runSynchronizedFrame(const std::array<MultiplayerRoom::FrameInput, 2>& inputs,
+                             bool startKartLink, const std::array<u32, 2>& kartControls);
+    bool prepareKartLinkControl(u32& control);
     MultiplayerRoom::FrameInput readLocalFrameInput() const;
     static void applyFrameInput(NDS& core, const MultiplayerRoom::FrameInput& input);
     void setBatteryLevels();
@@ -91,9 +93,10 @@ private:
     NDS* nds;
     NDS* parkedNds = nullptr;
     std::array<std::unique_ptr<NDS>, 2> syncCores{};
-    std::unique_ptr<DeterministicMP> localRadio;
-    std::array<bool, 2> frameOpen{};
+    std::unique_ptr<NetSyncFrameRunner> localRadio;
     bool localMultiplayerGraphics = false;
+    bool kartLinkEligible = false;
+    bool kartLinkActive = false;
     std::atomic<bool> syncStartRequested{false};
     std::atomic<u32> touchInput{0};
     std::atomic<u32> inputMask;
@@ -103,6 +106,15 @@ private:
     int syncSlot = -1;
     pid_t syncAffinityThread = 0;
     cpu_set_t syncPreviousAffinity{};
+#ifdef PITAHAYA_NETSYNC_DEDICATED
+    cpu_set_t syncPrimaryAffinity{};
+#endif
+#ifdef PITAHAYA_NETSYNC_BENCHMARK
+    u64 syncTraceSession = 0;
+    u64 syncTracePress = 0;
+    u64 syncTraceApplied = 0;
+    u32 syncTraceInputFrame = 0;
+#endif
     void preferNetSyncPerformanceCores();
     void restoreNetSyncAffinity();
     melonDS::MacAddress standaloneMac{};

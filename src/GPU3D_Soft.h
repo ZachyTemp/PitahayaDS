@@ -34,6 +34,8 @@ public:
     void Reset(GPU& gpu) override;
 
     void SetThreaded(bool threaded, GPU& gpu) noexcept;
+    void PrepareNetSyncCapture(GPU& gpu);
+    void SetPairedScanlines(bool enabled) noexcept { PairedScanlines = enabled; }
     void SetHalfRate3D(bool enabled) noexcept { HalfRate3D = enabled; }
     [[nodiscard]] bool IsThreaded() const noexcept { return Threaded; }
 
@@ -452,7 +454,7 @@ private:
     using PolygonBand = std::array<u64, PolygonMaskCount>;
     void RenderScanline(const GPU& gpu, s32 y, const PolygonBand& band, int polygonMaskCount);
     u32 CalculateFogDensity(const GPU3D& gpu3d, u32 pixeladdr) const;
-    void ScanlineFinalPass(const GPU3D& gpu3d, s32 y);
+    void ScanlineFinalPass(const GPU3D& gpu3d, s32 y, int rowStep);
     void ClearBuffers(const GPU& gpu);
     void RenderPolygons(const GPU& gpu, bool threaded, Polygon** polygons, int npolys);
 
@@ -490,13 +492,16 @@ private:
     bool FrameIdentical = false;
     bool HalfRate3D = false;
     bool PreviousFrameSkipped = true;
+    bool PairedScanlines = false;
+    bool FrameUsesPairedScanlines = false;
 
     // threading
 
     bool Threaded = false;
     Platform::Thread* RenderThread;
     std::atomic_bool RenderThreadRunning;
-    std::atomic_bool RenderThreadRendering;
+    bool RenderTaskQueued = false; // Owned by the emulation thread.
+    void WaitForRenderTask();
 
     // Used by the main thread to tell the render thread to start rendering a frame
     Platform::Semaphore* Sema_RenderStart;

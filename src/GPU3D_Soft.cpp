@@ -42,6 +42,9 @@ void SoftRenderer::StopRenderThread()
         Platform::Thread_Wait(RenderThread);
         Platform::Thread_Free(RenderThread);
         RenderThread = nullptr;
+        RenderTaskQueued = false;
+        Platform::Semaphore_Reset(Sema_RenderStart);
+        Platform::Semaphore_Reset(Sema_RenderDone);
     }
 }
 
@@ -57,28 +60,9 @@ void SoftRenderer::SetupRenderThread(GPU& gpu)
             });
         }
 
-        // "Be on standby, but don't start rendering until I tell you to!"
-        Platform::Semaphore_Reset(Sema_RenderStart);
-
-        // "Oh, sorry, were you already in the middle of a frame from the last iteration?"
-        if (RenderThreadRendering)
-            // "Tell me when you're done, I'll wait here."
-            Platform::Semaphore_Wait(Sema_RenderDone);
-
-        // "All good? Okay, let me give you your training."
-        // "(Maybe you're still the same thread, but I have to tell you this stuff anyway.)"
-
-        // "This is the signal you'll send when you're done with a frame."
-        // "I'll listen for it when I need to show something to the frontend."
-        Platform::Semaphore_Reset(Sema_RenderDone);
-
-        // "This is the signal I'll send when I want you to start rendering."
-        // "Don't do anything until you get the message."
-        Platform::Semaphore_Reset(Sema_RenderStart);
-
-        // "This is the signal you'll send every time you finish drawing a line."
-        // "I might need some of your scanlines before you finish the whole buffer,"
-        // "so let me know as soon as you're done with each one."
+        // A restart can follow VCount144 before the worker goes back to sleep.
+        // Only the emulation thread owns the completion token for each request.
+        WaitForRenderTask();
         Platform::Semaphore_Reset(Sema_ScanlineCount);
     }
     else
@@ -87,10 +71,20 @@ void SoftRenderer::SetupRenderThread(GPU& gpu)
     }
 }
 
+void SoftRenderer::WaitForRenderTask()
+{
+    if (RenderTaskQueued)
+    {
+        Platform::Semaphore_Wait(Sema_RenderDone);
+        RenderTaskQueued = false;
+    }
+}
+
 void SoftRenderer::EnableRenderThread()
 {
     if (Threaded && Sema_RenderStart)
     {
+        RenderTaskQueued = true;
         Platform::Semaphore_Post(Sema_RenderStart);
     }
 }
@@ -103,7 +97,6 @@ SoftRenderer::SoftRenderer() noexcept
     Sema_ScanlineCount = Platform::Semaphore_Create();
 
     RenderThreadRunning = false;
-    RenderThreadRendering = false;
     RenderThread = nullptr;
 }
 
@@ -118,6 +111,7 @@ SoftRenderer::~SoftRenderer()
 
 void SoftRenderer::Reset(GPU& gpu)
 {
+    WaitForRenderTask();
     memset(ColorBuffer, 0, BufferSize * 2 * 4);
     memset(DepthBuffer, 0, BufferSize * 2 * 4);
     memset(AttrBuffer, 0, BufferSize * 2 * 4);
@@ -1405,6 +1399,22 @@ void SoftRenderer::RenderScanline(const GPU& gpu, s32 y, const PolygonBand& band
                 (y >= polygon->YBottom && !(y == polygon->YTop && polygon->YBottom == polygon->YTop)))
                 continue;
 
+            if (FrameUsesPairedScanlines && (y & 1))
+            {
+                // Maintain edge interpolation on omitted rows, including vertices
+                // that begin a new edge between two sampled rows.
+                if (polygon->YTop != polygon->YBottom)
+                {
+                    if (y >= polygon->Vertices[rp->NextVL]->FinalPosition[1] && rp->CurVL != polygon->VBottom)
+                        SetupPolygonLeftEdge(rp, y);
+                    if (y >= polygon->Vertices[rp->NextVR]->FinalPosition[1] && rp->CurVR != polygon->VBottom)
+                        SetupPolygonRightEdge(rp, y);
+                }
+                rp->XL = rp->SlopeL.Step();
+                rp->XR = rp->SlopeR.Step();
+                continue;
+            }
+
             if (polygon->IsShadowMask)
                 RenderShadowMaskScanline(gpu.GPU3D, rp, y);
             else
@@ -1452,7 +1462,7 @@ u32 SoftRenderer::CalculateFogDensity(const GPU3D& gpu3d, u32 pixeladdr) const
     return density;
 }
 
-void SoftRenderer::ScanlineFinalPass(const GPU3D& gpu3d, s32 y)
+void SoftRenderer::ScanlineFinalPass(const GPU3D& gpu3d, s32 y, int rowStep)
 {
     // to consider:
     // clearing all polygon fog flags if the master flag isn't set?
@@ -1462,6 +1472,8 @@ void SoftRenderer::ScanlineFinalPass(const GPU3D& gpu3d, s32 y)
     {
         // edge marking
         // only applied to topmost pixels
+        const int above = (y == 0 ? 1 : rowStep) * ScanlineWidth;
+        const int below = std::min(rowStep, 192 - y) * ScanlineWidth;
 
         for (int x = 0; x < 256; x++)
         {
@@ -1475,8 +1487,8 @@ void SoftRenderer::ScanlineFinalPass(const GPU3D& gpu3d, s32 y)
 
             if (((polyid != (AttrBuffer[pixeladdr-1] >> 24)) && (z < DepthBuffer[pixeladdr-1])) ||
                 ((polyid != (AttrBuffer[pixeladdr+1] >> 24)) && (z < DepthBuffer[pixeladdr+1])) ||
-                ((polyid != (AttrBuffer[pixeladdr-ScanlineWidth] >> 24)) && (z < DepthBuffer[pixeladdr-ScanlineWidth])) ||
-                ((polyid != (AttrBuffer[pixeladdr+ScanlineWidth] >> 24)) && (z < DepthBuffer[pixeladdr+ScanlineWidth])))
+                ((polyid != (AttrBuffer[pixeladdr-above] >> 24)) && (z < DepthBuffer[pixeladdr-above])) ||
+                ((polyid != (AttrBuffer[pixeladdr+below] >> 24)) && (z < DepthBuffer[pixeladdr+below])))
             {
                 u16 edgecolor = gpu3d.RenderEdgeTable[polyid >> 3];
                 u32 edgeR = (edgecolor << 1) & 0x3E; if (edgeR) edgeR++;
@@ -1734,33 +1746,41 @@ void SoftRenderer::RenderPolygons(const GPU& gpu, bool threaded, Polygon** polyg
     }
     const int polygonMaskCount = (polygonCount + 63) / 64;
 
-    RenderScanline(gpu, 0, bands[0], polygonMaskCount);
-
-    for (s32 y = 1; y < 192; y++)
-    {
-        RenderScanline(gpu, y, bands[y / PolygonBandHeight], polygonMaskCount);
-        ScanlineFinalPass(gpu.GPU3D, y-1);
-
+    const int rowStep = FrameUsesPairedScanlines ? 2 : 1;
+    const auto publishRow = [&](int y) {
+        ScanlineFinalPass(gpu.GPU3D, y, rowStep);
+        if (rowStep == 2)
+        {
+            u32* pixels = &ColorBuffer[FirstPixelOffset + y * ScanlineWidth];
+            std::copy_n(pixels, 256, pixels + ScanlineWidth);
+        }
         if (threaded)
-            // Notify the main thread that we're done with a scanline.
-            Platform::Semaphore_Post(Sema_ScanlineCount);
+            Platform::Semaphore_Post(Sema_ScanlineCount, rowStep);
+    };
+    for (s32 y = 0; y < 192; ++y)
+    {
+        if (FrameUsesPairedScanlines && !(y & 1))
+            PrevIsShadowMask = false;
+        RenderScanline(gpu, y, bands[y / PolygonBandHeight], polygonMaskCount);
+        if (y >= rowStep && y % rowStep == 0)
+            publishRow(y - rowStep);
     }
-
-    ScanlineFinalPass(gpu.GPU3D, 191);
-
-    if (threaded)
-        // If this renderer is threaded, notify the main thread that we're done with the frame.
-        Platform::Semaphore_Post(Sema_ScanlineCount);
+    publishRow(192 - rowStep);
 }
 
 void SoftRenderer::VCount144(GPU& gpu)
 {
-    if (RenderThreadRunning.load(std::memory_order_relaxed) && !gpu.GPU3D.AbortFrame)
-        Platform::Semaphore_Wait(Sema_RenderDone);
+    if (!gpu.GPU3D.AbortFrame)
+        WaitForRenderTask();
 }
 
 void SoftRenderer::RenderFrame(GPU& gpu)
 {
+    if (RenderTaskQueued)
+    {
+        WaitForRenderTask();
+        Platform::Semaphore_Reset(Sema_ScanlineCount);
+    }
     if (gpu.SkipRender && !(gpu.GPU2D_A.CaptureCnt & (1u << 31)))
     {
         PreviousFrameSkipped = true;
@@ -1774,21 +1794,40 @@ void SoftRenderer::RenderFrame(GPU& gpu)
 
     // Repeat only the previous 3D image. The CPU, audio and 2D compositor still run every frame.
     const bool capturePending = gpu.GPU2D_A.CaptureCnt & (1u << 31);
-    const bool skipFrame = HalfRate3D && !PreviousFrameSkipped && !capturePending;
-    FrameIdentical = skipFrame || (!PreviousFrameSkipped && !textureChanged && !texPalChanged
-                                  && gpu.GPU3D.RenderFrameIdentical);
+    const bool paired = PairedScanlines && !capturePending;
+    const bool resolutionChanged = paired != FrameUsesPairedScanlines;
+    FrameUsesPairedScanlines = paired;
+    const bool skipFrame = HalfRate3D && !paired && !PreviousFrameSkipped && !capturePending;
+    FrameIdentical = skipFrame || (!PreviousFrameSkipped && !resolutionChanged && !textureChanged &&
+                                  !texPalChanged && gpu.GPU3D.RenderFrameIdentical);
     PreviousFrameSkipped = skipFrame;
 
     if (RenderThreadRunning.load(std::memory_order_relaxed))
     {
-        // "Render thread, you're up! Get moving."
-        Platform::Semaphore_Post(Sema_RenderStart);
+        EnableRenderThread();
     }
     else if (!FrameIdentical)
     {
         ClearBuffers(gpu);
         RenderPolygons(gpu, false, &gpu.GPU3D.RenderPolygonRAM[0], gpu.GPU3D.RenderNumPolygons);
     }
+}
+
+void SoftRenderer::PrepareNetSyncCapture(GPU& gpu)
+{
+    if (!PairedScanlines || gpu.GPU3D.AbortFrame ||
+        (!FrameUsesPairedScanlines && !(gpu.SkipRender && PreviousFrameSkipped)))
+        return;
+
+    // The game can enable capture after the 3D renderer starts at line 215.
+    // No visible scanline has been consumed yet. Replace the pending frame at
+    // native resolution before capture can write it into game-readable VRAM.
+    if (RenderThreadRunning.load(std::memory_order_relaxed) && !gpu.SkipRender)
+    {
+        WaitForRenderTask();
+        Platform::Semaphore_Reset(Sema_ScanlineCount);
+    }
+    gpu.GPU3D.VCount215(gpu);
 }
 
 void SoftRenderer::RestartFrame(GPU& gpu)
@@ -1813,7 +1852,6 @@ void SoftRenderer::RenderThreadFunc(GPU& gpu)
         // if they do so while the render thread is busy here,
         // the ensuing race conditions may cause a crash
         // (since some of the GPU state includes pointers).
-        RenderThreadRendering = true;
         if (FrameIdentical)
         { // If no rendering is needed, just say we're done.
             Platform::Semaphore_Post(Sema_ScanlineCount, 192);
@@ -1828,7 +1866,6 @@ void SoftRenderer::RenderThreadFunc(GPU& gpu)
         // and that it's safe to access the GPU state again.
         Platform::Semaphore_Post(Sema_RenderDone);
 
-        RenderThreadRendering = false;
     }
 }
 

@@ -31,6 +31,18 @@ struct Frame {
     std::unique_ptr<u32[]> stagedPixels;
     bool staged = false;
     bool wasPresented{};
+#ifdef PITAHAYA_NETSYNC_BENCHMARK
+    struct NetSyncTiming {
+        u64 session = 0;
+        u64 readyNs = 0;
+        u64 pressNs = 0;
+        u64 appliedNs = 0;
+        u32 inputFrame = 0;
+        u32 frameNumber = 0;
+        u32 exchangeUs = 0;
+        u32 computeUs = 0;
+    } netSync;
+#endif
 
     void stageSoftwareFrame(const u32* topScreen, const u32* bottomScreen);
 };

@@ -216,7 +216,11 @@ if (WIN32)
         target_include_directories(core PUBLIC ${DIRENT_INCLUDE_DIRS})
     endif()
 elseif (ANDROID)
-    target_link_libraries(core)
+    # These adapters read NDS members. Compile with the emulator's feature
+    # definitions so that inline accessors use the same object layout.
+    target_sources(core PRIVATE net/NetSyncFrameRunner.cpp net/MarioKartRaceLink.cpp)
+    set_source_files_properties(net/NetSyncFrameRunner.cpp net/MarioKartRaceLink.cpp
+        PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}")
     if (ENABLE_OGLRENDERER)
         target_link_libraries(core PRIVATE EGL GLESv3)
     endif()

@@ -19,6 +19,7 @@
 #include "GPU2D_Soft.h"
 #include "GPU.h"
 #include "GPU3D.h"
+#include "GPU3D_Soft.h"
 
 namespace melonDS
 {
@@ -142,7 +143,11 @@ void SoftRenderer::DrawScanline(u32 line, Unit* unit)
     if (CurUnit->Num && !CurUnit->Enabled) forceblank = true;
 
     if (line == 0 && CurUnit->CaptureCnt & (1 << 31) && !forceblank)
+    {
+        if (GPU.NetSync && CurUnit->Num == 0 && !CurUnit->CaptureLatch && !GPU.GPU3D.IsRendererAccelerated())
+            static_cast<melonDS::SoftRenderer&>(GPU.GetRenderer3D()).PrepareNetSyncCapture(GPU);
         CurUnit->CaptureLatch = true;
+    }
 
     const bool capture = CurUnit->Num == 0 && CurUnit->CaptureLatch;
     if (GPU.SkipRender && !capture)

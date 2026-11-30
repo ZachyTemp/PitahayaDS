@@ -143,6 +143,7 @@ private:
 
     void UpdateClipMatrix() noexcept;
     void ResetRenderingState() noexcept;
+    void SortRenderPolygons() noexcept;
     void AddCycles(s32 num) noexcept;
     void NextVertexSlot() noexcept;
     void StallPolygonPipeline(s32 delay, s32 nonstalldelay) noexcept;
@@ -272,6 +273,7 @@ public:
     u32 RenderClearAttr2 = 0;
 
     bool RenderFrameIdentical = false; // not part of the hardware state, don't serialize
+    u16 PendingRenderSort = 0;
     u64 RenderRevision = 0; // Host-side generation of latched geometry and render registers.
 
     bool AbortFrame = false;

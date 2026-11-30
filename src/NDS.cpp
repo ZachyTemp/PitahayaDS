@@ -834,9 +834,9 @@ u64 NDS::GetNextScheduledEvent()
 u64 NDS::NextTarget()
 {
     const u64 minEvent = GetNextScheduledEvent();
-    // An 8 us Wi-Fi timer tick is 268–269 DS cycles. In NetSync,
-    // let the normal event margin reach that tick in a single iteration.
-    const u64 max = SysTimestamp + (GPU.NetSync ? 268 : kMaxIterationCycles);
+    // An 8 us Wi-Fi tick is 268–269 DS cycles. Let the scheduler
+    // reach it without extra CPU iterations or skipping an earlier event.
+    const u64 max = SysTimestamp + ((GPU.NetSync || LocalWirelessTiming) ? 268 : kMaxIterationCycles);
     if (minEvent < max + kIterationCycleMargin)
         return minEvent;
 

@@ -407,6 +407,7 @@ public: // TODO: Encapsulate the rest of these members
     bool RunSlice(u64 targetSysTimestamp);
     u32 EndFrame();
     u64 GetSysTimestamp() const noexcept;
+    void SetLocalWirelessTiming(bool enabled) noexcept { LocalWirelessTiming = enabled; }
 
     bool IsRunning() const noexcept { return Running; }
 
@@ -504,6 +505,7 @@ protected:
     u32 SchedListMask;
     u64 NextScheduledEvent = UINT64_MAX;
     bool NextScheduledEventDirty = false;
+    bool LocalWirelessTiming = false;
     u64 SysTimestamp;
     u8 WRAMCnt;
     u8 PostFlag9;
