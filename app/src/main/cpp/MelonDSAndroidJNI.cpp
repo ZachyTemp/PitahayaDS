@@ -26,6 +26,7 @@
 #include "performancehint/PerformanceHintManagerFactory.h"
 
 #include "Platform.h"
+#include "net/MultiplayerRoom.h"
 
 enum GbaSlotType {
     NONE = 0,
@@ -45,8 +46,7 @@ bool started = false;
 bool stop;
 bool paused;
 std::atomic_bool isThreadReallyPaused = false;
-int observedFrames = 0;
-float fps = 0;
+std::atomic<float> fps{0.0f};
 int targetFps;
 float fastForwardSpeedMultiplier;
 bool limitFps = true;
@@ -60,6 +60,8 @@ static const int64_t FRAME_DURATION_1000FPS_NS = 1000000; // 1ms. Used as frame 
 ThreadSafePerformanceHintSession* performanceHintSession = nullptr;
 
 static std::mutex stylusMutex;
+// Presentation can retain a queue slot through the synchronous Android draw callback.
+static std::mutex presentationMutex;
 static RightStickStylus rightStickStylus;
 static std::atomic_bool rightStickActive{false};
 static std::atomic_bool buttonTapPending{false};
@@ -97,6 +99,7 @@ Java_me_magnum_melonds_MelonEmulator_setupEmulator(JNIEnv* env, jobject thiz, jo
     androidCameraHandler = new MelonDSAndroidCameraHandler(jniEnvHandler, globalCameraManager);
     u32* screenshotBufferPointer = (u32*) env->GetDirectBufferAddress(screenshotBuffer);
 
+    std::lock_guard lock(presentationMutex);
     MelonDSAndroid::setConfiguration(std::move(finalEmulatorConfiguration));
     MelonDSAndroid::setup(androidCameraHandler, std::move(androidEventMessenger), screenshotBufferPointer, 0);
     paused = false;
@@ -284,6 +287,7 @@ Java_me_magnum_melonds_MelonEmulator_startEmulation(JNIEnv* env, jobject thiz)
 JNIEXPORT void JNICALL
 Java_me_magnum_melonds_MelonEmulator_presentFrame(JNIEnv* env, jobject thiz, jlong deadlineNs, jboolean redrawPreviousFrame, jobject renderFrameCallback)
 {
+    std::lock_guard lock(presentationMutex);
     std::optional<std::chrono::time_point<std::chrono::steady_clock>> deadlineTime;
     if (deadlineNs > 0)
     {
@@ -302,7 +306,16 @@ Java_me_magnum_melonds_MelonEmulator_presentFrame(JNIEnv* env, jobject thiz, jlo
         return;
 
     jclass presentFrameWrapperClass = env->GetObjectClass(renderFrameCallback);
-    jmethodID renderFrameMethodId = env->GetMethodID(presentFrameWrapperClass, "renderFrame", "(ZI)V");
+    jmethodID renderFrameMethodId = env->GetMethodID(presentFrameWrapperClass, "renderFrame", "(ZIJ)V");
+
+    if (presentationFrame && presentationFrame->staged)
+    {
+        env->CallVoidMethod(renderFrameCallback, renderFrameMethodId, true, jint{0},
+                            reinterpret_cast<jlong>(presentationFrame->stagedPixels.get()));
+        presentationFrame->wasPresented = true;
+        return;
+    }
+
     EGLDisplay currentDisplay = eglGetCurrentDisplay();
 
     if (presentationFrame != nullptr && presentationFrame->presentFence)
@@ -313,9 +326,10 @@ Java_me_magnum_melonds_MelonEmulator_presentFrame(JNIEnv* env, jobject thiz, jlo
 
     if (presentationFrame != nullptr)
     {
-        eglWaitSyncKHR(currentDisplay, presentationFrame->renderFence, 0);
-        env->CallVoidMethod(renderFrameCallback, renderFrameMethodId, true, (jint) presentationFrame->frameTexture);
-        presentationFrame->presentFence = eglCreateSyncKHR(eglGetCurrentDisplay(), EGL_SYNC_FENCE_KHR, nullptr);
+        if (presentationFrame->renderFence)
+            eglWaitSyncKHR(currentDisplay, presentationFrame->renderFence, 0);
+        env->CallVoidMethod(renderFrameCallback, renderFrameMethodId, true, (jint) presentationFrame->frameTexture, jlong{0});
+        presentationFrame->presentFence = eglCreateSyncKHR(currentDisplay, EGL_SYNC_FENCE_KHR, nullptr);
         if (presentationFrame->presentFence) {
             // The next VSYNC can skip presentation, so submit the producer's read
             // dependency now instead of relying on a later buffer swap to flush it.
@@ -325,14 +339,14 @@ Java_me_magnum_melonds_MelonEmulator_presentFrame(JNIEnv* env, jobject thiz, jlo
     }
     else
     {
-        env->CallVoidMethod(renderFrameCallback, renderFrameMethodId, false, 0);
+        env->CallVoidMethod(renderFrameCallback, renderFrameMethodId, false, jint{0}, jlong{0});
     }
 }
 
 JNIEXPORT jfloat JNICALL
 Java_me_magnum_melonds_MelonEmulator_getFPS(JNIEnv* env, jobject thiz)
 {
-    return fps;
+    return fps.load(std::memory_order_relaxed);
 }
 
 JNIEXPORT void JNICALL
@@ -507,7 +521,10 @@ Java_me_magnum_melonds_MelonEmulator_stopEmulation(JNIEnv* env, jobject thiz)
         pthread_cond_destroy(&emuThreadCond);
     }
 
-    MelonDSAndroid::cleanup();
+    {
+        std::lock_guard lock(presentationMutex);
+        MelonDSAndroid::cleanup();
+    }
 
     env->DeleteGlobalRef(globalCameraManager);
 
@@ -548,11 +565,11 @@ Java_me_magnum_melonds_MelonEmulator_setRightStickAim(JNIEnv*, jobject, jfloat x
 }
 
 JNIEXPORT void JNICALL
-Java_me_magnum_melonds_MelonEmulator_setAimArea(JNIEnv*, jobject, jint x, jint y, jint halfWidth, jint halfHeight)
+Java_me_magnum_melonds_MelonEmulator_setAimArea(JNIEnv*, jobject, jint x, jint y, jint halfWidth, jint halfHeight, jfloat speed, jboolean shortSwipes)
 {
     std::lock_guard lock(stylusMutex);
     rightStickStylus.stop(MelonDSAndroid::releaseScreen);
-    rightStickStylus.setArea(x, y, halfWidth, halfHeight);
+    rightStickStylus.setArea(x, y, halfWidth, halfHeight, speed, shortSwipes);
 }
 
 JNIEXPORT void JNICALL
@@ -681,6 +698,8 @@ void* emulate(void*)
     double startTick = getCurrentMillis();
     double lastTick = startTick;
     double lastMeasureFpsTick = startTick;
+    int observedFrames = 0;
+    fps.store(0.0f, std::memory_order_relaxed);
     double frameLimitError = 0.0;
 
     MelonDSAndroid::start();
@@ -705,6 +724,8 @@ void* emulate(void*)
 
             frameLimitError = 0;
             lastTick = getCurrentMillis();
+            lastMeasureFpsTick = lastTick;
+            observedFrames = 0;
             isThreadReallyPaused = false;
         }
 
@@ -741,15 +762,29 @@ void* emulate(void*)
         double delay = currentTick - lastTick;
 
         // All times are in ms
-        double frameTimeStep = (double) nLines / ((float) targetFps * 263.0) * 1000.0;
+        const u32 pacingLines = nLines ? nLines : 263;
+        double frameTimeStep = (double) pacingLines / ((float) targetFps * 263.0) * 1000.0;
         if (frameTimeStep < 1)
             frameTimeStep = 1;
 
         if (limitFps)
         {
-            frameLimitError += frameTimeStep - delay;
-            if (frameLimitError < -frameTimeStep)
-                frameLimitError = -frameTimeStep;
+            const bool synchronizedPlay = melonDS::MultiplayerRoom::FrameSyncEnabled();
+            if (synchronizedPlay) {
+                const auto backlog = melonDS::MultiplayerRoom::GuestPlaybackBacklog();
+                if (backlog >= 3)
+                    frameTimeStep = 0;
+                else if (backlog)
+                    frameTimeStep *= 0.70;
+            }
+            if (synchronizedPlay && melonDS::MultiplayerRoom::ConsumeGuestPlaybackStart())
+                frameLimitError = 0;
+            else
+                frameLimitError += frameTimeStep - delay;
+            // Recover short bursts of network jitter while keeping the usual pacing for solo play.
+            const auto maxLate = synchronizedPlay ? 3 * frameTimeStep : frameTimeStep;
+            if (frameLimitError < -maxLate)
+                frameLimitError = -maxLate;
             if (frameLimitError > frameTimeStep)
                 frameLimitError = frameTimeStep;
 
@@ -771,9 +806,12 @@ void* emulate(void*)
             lastTick = getCurrentMillis();
         }
 
-        observedFrames++;
-        if (observedFrames >= 30) {
-            fps = (observedFrames * 1000.0) / (lastTick - lastMeasureFpsTick);
+        // NetSync can wait for peer input without advancing either emulated console.
+        if (nLines)
+            observedFrames++;
+        const double measurementTime = lastTick - lastMeasureFpsTick;
+        if (measurementTime >= 500.0) {
+            fps.store(static_cast<float>(observedFrames * 1000.0 / measurementTime), std::memory_order_relaxed);
             lastMeasureFpsTick = lastTick;
             observedFrames = 0;
         }

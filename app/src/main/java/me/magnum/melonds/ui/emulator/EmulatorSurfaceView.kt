@@ -69,7 +69,7 @@ class EmulatorSurfaceView(context: Context, attrs: AttributeSet? = null) : Surfa
                 renderer?.needsRedrawOfPreviousFrame() != false
     }
 
-    fun doFrame(glContext: GlContext, presentFrameWrapper: PresentFrameWrapper) {
+    fun doFrame(glContext: GlContext, presentFrameWrapper: PresentFrameWrapper, stagedPixels: Long) {
         synchronized(surfaceLock) {
             if (windowSurfaceInvalidated) {
                 windowSurface?.let { glContext.destroyWindowSurface(it) }
@@ -87,6 +87,10 @@ class EmulatorSurfaceView(context: Context, attrs: AttributeSet? = null) : Surfa
 
             glContext.use(windowSurface!!)
             GLES30.glViewport(0, 0, width, height)
+
+            if (stagedPixels != 0L && presentFrameWrapper.textureId == 0) {
+                presentFrameWrapper.textureId = glContext.uploadStagedFrame(stagedPixels)
+            }
 
             if (surfaceState == SurfaceState.UNINITIALIZED && renderer != null) {
                 renderer?.onSurfaceCreated()

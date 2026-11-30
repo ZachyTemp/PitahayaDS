@@ -6,18 +6,19 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.text.InputFilter
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
-import android.widget.AdapterView
-import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
-import android.widget.Spinner
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
+import androidx.core.widget.doAfterTextChanged
 import kotlin.math.roundToInt
 
 internal class ControllerTouchEditor(
@@ -25,115 +26,197 @@ internal class ControllerTouchEditor(
     private val profile: ControllerTouchProfile,
 ) {
     fun show(preview: Bitmap?, onClose: () -> Unit) {
-        var area = profile.area
-        val bindings = profile.bindings.toMutableMap()
-        var selected: TouchAction? = null
-        var awaitingKey = false
-        val density = context.resources.displayMetrics.density
-        val content = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            val padding = (18 * density).roundToInt()
-            setPadding(padding, 0, padding, padding)
-        }
-        val selector = Spinner(context).apply {
-            adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item,
-                listOf("Right-stick aim area") + TouchAction.entries.map { it.label })
-            content.addView(this)
-        }
-        val panel = TouchPreview(context, preview) { x, y ->
-            val action = selected
-            if (action == null) {
-                area = area.placedAt(x, y)
-            } else {
-                val old = bindings.getValue(action)
-                bindings[action] = old.copy(x = x, y = y)
-            }
-        }
-        content.addView(panel, LinearLayout.LayoutParams(-1, (166 * density).roundToInt()))
-        val widthLabel = TextView(context).also { content.addView(it) }
-        val width = SeekBar(context).also { content.addView(it) }
-        val heightLabel = TextView(context).also { content.addView(it) }
-        val height = SeekBar(context).also { content.addView(it) }
-        val bind = Button(context).also { content.addView(it) }
-        val clear = Button(context).apply { text = "Clear binding"; content.addView(this) }
+        var aim = profile.aim
+        val bindings = profile.bindings.toMutableList()
+        val content = column()
+        val rows = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(rows)
+
         fun refresh() {
-            val action = selected
-            val editingAim = action == null
-            for (view in listOf(widthLabel, width, heightLabel, height)) view.visibility = if (editingAim) View.VISIBLE else View.GONE
-            bind.visibility = if (editingAim) View.GONE else View.VISIBLE
-            clear.visibility = bind.visibility
-            width.max = minOf(area.x, 255 - area.x) - 4
-            height.max = minOf(area.y, 191 - area.y) - 4
-            width.progress = area.width - 4
-            height.progress = area.height - 4
-            widthLabel.text = "Horizontal range: ${area.width * 2} DS pixels"
-            heightLabel.text = "Vertical range: ${area.height * 2} DS pixels"
-            if (action != null) {
-                val key = bindings.getValue(action).key
-                bind.text = when {
-                    awaitingKey -> "Press a controller button"
-                    key == KeyEvent.KEYCODE_UNKNOWN -> "Bind controller button"
-                    else -> KeyEvent.keyCodeToString(key).removePrefix("KEYCODE_")
-                }
+            rows.removeAllViews()
+            if (aim == null && bindings.isEmpty()) {
+                rows.addView(TextView(context).apply { text = "No bindings for this game" })
             }
-            panel.update(area, action?.let { bindings[it] })
-        }
-        panel.onPlacementChanged = ::refresh
-        selector.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onNothingSelected(parent: AdapterView<*>) = Unit
-            override fun onItemSelected(parent: AdapterView<*>, view: View?, pos: Int, id: Long) {
-                selected = TouchAction.entries.getOrNull(pos - 1)
-                awaitingKey = false
-                refresh()
+            val currentAim = aim
+            if (currentAim == null) {
+                rows.addView(button("Add right-stick aim") {
+                    editAim(preview, null) { aim = it; refresh() }
+                })
+            } else {
+                rows.addView(button("Right-stick aim") {
+                    editAim(preview, currentAim) { aim = it; refresh() }
+                })
+            }
+            for ((index, action) in bindings.withIndex()) {
+                rows.addView(button("${action.label} · ${keyLabel(action.key)}") {
+                    editAction(preview, action) { updated ->
+                        if (updated == null) {
+                            bindings.removeAt(index)
+                        } else {
+                            releaseDuplicateKey(bindings, updated.key, index)
+                            bindings[index] = updated
+                        }
+                        refresh()
+                    }
+                })
             }
         }
-        fun onSeekBarChanged(change: (Int) -> Unit) = object : SeekBar.OnSeekBarChangeListener {
-            override fun onStartTrackingTouch(bar: SeekBar) = Unit
-            override fun onStopTrackingTouch(bar: SeekBar) = Unit
-            override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
-                if (fromUser) {
-                    change(progress + 4)
+
+        content.addView(button("Add action") {
+            editAction(preview, null) { action ->
+                if (action != null) {
+                    releaseDuplicateKey(bindings, action.key)
+                    bindings.add(action)
                     refresh()
                 }
             }
-        }
-        width.setOnSeekBarChangeListener(onSeekBarChanged { area = area.copy(width = it) })
-        height.setOnSeekBarChangeListener(onSeekBarChanged { area = area.copy(height = it) })
-        bind.setOnClickListener { awaitingKey = true; refresh() }
-        clear.setOnClickListener {
-            selected?.let { bindings[it] = bindings.getValue(it).copy(key = KeyEvent.KEYCODE_UNKNOWN) }
-            awaitingKey = false
-            refresh()
-        }
+        })
         refresh()
-        val dialog = AlertDialog.Builder(context)
+        AlertDialog.Builder(context)
             .setTitle("Controller touch mapping")
-            .setView(ScrollView(context).apply { addView(content) })
+            .setView(scroll(content))
             .setNegativeButton(android.R.string.cancel, null)
-            .setPositiveButton(android.R.string.ok) { _, _ ->
-                profile.area = area
-                profile.bindings.putAll(bindings)
-                profile.save()
-            }
+            .setPositiveButton("Save") { _, _ -> profile.save(aim, bindings) }
             .setOnDismissListener { onClose() }
+            .show()
+    }
+
+    private fun editAim(preview: Bitmap?, existing: AimArea?, onSave: (AimArea?) -> Unit) {
+        var aim = existing ?: AimArea(width = 45, height = 35, speedPercent = 200, shortSwipes = true)
+        val content = column()
+        val panel = TouchPreview(context, preview) { x, y -> aim = aim.placedAt(x, y) }
+        content.addView(panel, LinearLayout.LayoutParams(-1, dp(170)))
+        val widthLabel = TextView(context).also(content::addView)
+        val width = SeekBar(context).also(content::addView)
+        val heightLabel = TextView(context).also(content::addView)
+        val height = SeekBar(context).also(content::addView)
+        val speedLabel = TextView(context).also(content::addView)
+        val speed = SeekBar(context).also(content::addView)
+        val shortSwipes = CheckBox(context).apply {
+            text = "Short swipes from center"
+            isChecked = aim.shortSwipes
+            setOnCheckedChangeListener { _, enabled -> aim = aim.copy(shortSwipes = enabled) }
+        }
+        content.addView(shortSwipes)
+        fun refresh() {
+            width.max = minOf(aim.x, 255 - aim.x) - 4
+            height.max = minOf(aim.y, 191 - aim.y) - 4
+            width.progress = aim.width - 4
+            height.progress = aim.height - 4
+            speed.max = 15
+            speed.progress = aim.speedPercent / 25 - 1
+            widthLabel.text = "Horizontal range · ${aim.width * 2} DS pixels"
+            heightLabel.text = "Vertical range · ${aim.height * 2} DS pixels"
+            speedLabel.text = "Sensitivity · ${aim.speedPercent}%"
+            panel.update(aim, null)
+        }
+        panel.onPlacementChanged = ::refresh
+        width.onUserChange { aim = aim.copy(width = it + 4); refresh() }
+        height.onUserChange { aim = aim.copy(height = it + 4); refresh() }
+        speed.onUserChange { aim = aim.copy(speedPercent = (it + 1) * 25); refresh() }
+        refresh()
+        AlertDialog.Builder(context)
+            .setTitle("Right-stick aim")
+            .setView(scroll(content))
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton("Save") { _, _ -> onSave(aim) }
+            .apply { if (existing != null) setNeutralButton("Remove") { _, _ -> onSave(null) } }
+            .show()
+    }
+
+    private fun editAction(preview: Bitmap?, existing: TouchBinding?, onSave: (TouchBinding?) -> Unit) {
+        var action = existing ?: TouchBinding("")
+        var hasPoint = existing != null
+        var awaitingKey = false
+        val content = column()
+        val name = EditText(context).apply {
+            hint = "Action name (e.g. Reload)"
+            setSingleLine()
+            filters = arrayOf(InputFilter.LengthFilter(60))
+            setText(action.label)
+        }
+        content.addView(name)
+        val panel = TouchPreview(context, preview) { x, y ->
+            hasPoint = true
+            action = action.copy(x = x, y = y)
+        }
+        content.addView(panel, LinearLayout.LayoutParams(-1, dp(170)))
+        val position = TextView(context).also(content::addView)
+        val bind = Button(context).also(content::addView)
+        val dialog = AlertDialog.Builder(context)
+            .setTitle(if (existing == null) "Add action" else "Edit action")
+            .setView(scroll(content))
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton("Save") { _, _ -> onSave(action.copy(label = name.text.toString().trim())) }
+            .apply { if (existing != null) setNeutralButton("Remove") { _, _ -> onSave(null) } }
             .create()
+
+        fun refresh() {
+            panel.update(AimArea(), action)
+            position.text = if (hasPoint) "Touch point · ${action.x}, ${action.y}" else "Tap the preview to place this action"
+            bind.text = when {
+                awaitingKey -> "Press a controller button"
+                action.key == KeyEvent.KEYCODE_UNKNOWN -> "Bind controller button"
+                else -> "Controller button · ${keyLabel(action.key)}"
+            }
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled =
+                name.text.isNotBlank() && hasPoint && action.key != KeyEvent.KEYCODE_UNKNOWN
+        }
+        panel.onPlacementChanged = ::refresh
+        bind.setOnClickListener { awaitingKey = true; refresh() }
+        name.doAfterTextChanged { refresh() }
         dialog.setOnKeyListener { _, key, event ->
-            val action = selected
-            if (!awaitingKey || action == null || !KeyEvent.isGamepadButton(key)) {
+            if (!awaitingKey || !event.isTouchMappingButton()) {
                 false
             } else {
                 if (event.action == KeyEvent.ACTION_UP) {
-                    bindings.replaceAll { _, old ->
-                        if (old.key == key) old.copy(key = KeyEvent.KEYCODE_UNKNOWN) else old
-                    }
-                    bindings[action] = bindings.getValue(action).copy(key = key)
+                    action = action.copy(key = key)
                     awaitingKey = false
                     refresh()
                 }
                 true
             }
         }
+        dialog.setOnShowListener { refresh() }
+        dialog.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
         dialog.show()
+    }
+
+    private fun releaseDuplicateKey(bindings: MutableList<TouchBinding>, key: Int, except: Int = -1) {
+        if (key == KeyEvent.KEYCODE_UNKNOWN) return
+        for (index in bindings.indices) {
+            if (index != except && bindings[index].key == key) {
+                bindings[index] = bindings[index].copy(key = KeyEvent.KEYCODE_UNKNOWN)
+            }
+        }
+    }
+
+    private fun keyLabel(key: Int) =
+        if (key == KeyEvent.KEYCODE_UNKNOWN) "Unbound" else KeyEvent.keyCodeToString(key).removePrefix("KEYCODE_")
+
+    private fun column() = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        val padding = dp(18)
+        setPadding(padding, 0, padding, padding)
+    }
+
+    private fun scroll(content: View) = ScrollView(context).apply { addView(content) }
+
+    private fun button(label: String, onClick: () -> Unit) = Button(context).apply {
+        text = label
+        setOnClickListener { onClick() }
+    }
+
+    private fun dp(value: Int) = (value * context.resources.displayMetrics.density).roundToInt()
+
+    private fun SeekBar.onUserChange(change: (Int) -> Unit) {
+        setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onStartTrackingTouch(bar: SeekBar) = Unit
+            override fun onStopTrackingTouch(bar: SeekBar) = Unit
+            override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
+                if (fromUser) change(progress)
+            }
+        })
     }
 
     private class TouchPreview(

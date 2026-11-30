@@ -154,19 +154,6 @@ private fun Content(
             }
         )
 
-        val rightStickAimOptions = listOf(
-            stringResource(R.string.off),
-            stringResource(R.string.on),
-        )
-        val rightStickAimSelection = if (romConfig.rightStickAim) 1 else 0
-        SingleChoiceItem(
-            name = stringResource(R.string.right_stick_aim),
-            value = rightStickAimOptions[rightStickAimSelection],
-            items = rightStickAimOptions,
-            selectedItemIndex = rightStickAimSelection,
-            onItemSelected = { onConfigUpdate(RomConfigUpdateEvent.RightStickAimUpdate(it == 1)) },
-        )
-
         val gbaSlotOptions = stringArrayResource(id = R.array.gba_slot_options)
         SingleChoiceItem(
             name = stringResource(id = R.string.label_rom_config_gba_slot),

@@ -53,7 +53,7 @@ class FrameRenderCoordinator {
         private val renderStatistics = RenderStatistics()
 
         private val frameRenderCallback = object : FrameRenderCallback {
-            override fun renderFrame(isValidFrame: Boolean, frameTextureId: Int) {
+            override fun renderFrame(isValidFrame: Boolean, frameTextureId: Int, stagedPixels: Long) {
                 val renderStart = System.nanoTime()
 
                 presentFrameWrapper.apply {
@@ -62,7 +62,7 @@ class FrameRenderCoordinator {
                 }
 
                 managedSurfaces.forEach {
-                    it.doFrame(glContext, presentFrameWrapper)
+                    it.doFrame(glContext, presentFrameWrapper, stagedPixels)
                 }
 
                 val renderDuration = System.nanoTime() - renderStart
@@ -125,6 +125,7 @@ class FrameRenderCoordinator {
         }
 
         private fun stopThread() {
+            glContext.deleteStagedTexture()
             managedSurfaces.forEach {
                 it.stop(glContext)
             }

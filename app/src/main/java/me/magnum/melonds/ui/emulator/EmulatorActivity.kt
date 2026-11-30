@@ -106,6 +106,7 @@ import me.magnum.melonds.ui.emulator.ui.AchievementListDialog
 import me.magnum.melonds.ui.emulator.ui.AchievementUpdatesUi
 import me.magnum.melonds.ui.emulator.ui.PendingSubmissionsDialog
 import me.magnum.melonds.ui.layouteditor.model.LayoutTarget
+import me.magnum.melonds.ui.multiplayer.MultiplayerDialog
 import me.magnum.melonds.ui.settings.SettingsActivity
 import me.magnum.melonds.ui.theme.MelonTheme
 import java.text.SimpleDateFormat
@@ -199,6 +200,7 @@ class EmulatorActivity : AppCompatActivity() {
     private val rightStickAimInput = RightStickAimInput()
     private val controllerTouchProfile by lazy { ControllerTouchProfile(this) }
     private var controllerTouchEditorOpen = false
+    private var multiplayerDialog: MultiplayerDialog? = null
     private val frontendInputHandler = object : FrontendInputHandler() {
         var fastForwardEnabled = false
             private set
@@ -552,8 +554,10 @@ class EmulatorActivity : AppCompatActivity() {
         lifecycleScope.launch {
             lifecycle.repeatOnLifecycle(Lifecycle.State.CREATED) {
                 viewModel.emulatorState.collectLatest {
-                    controllerTouchProfile.selectRom((it as? EmulatorState.RunningRom)?.rom?.uri)
-                    if (it !is EmulatorState.RunningRom || !it.rom.config.rightStickAim) rightStickAimInput.stop()
+                    val rom = (it as? EmulatorState.RunningRom)?.rom
+                    controllerTouchProfile.selectRom(rom?.uri, rom?.config?.rightStickAim == true)
+                    multiplayerDialog?.selectGame(rom?.uri)
+                    if (controllerTouchProfile.aim == null) rightStickAimInput.stop()
                     when (it) {
                         is EmulatorState.Uninitialized -> {
                             binding.viewLayoutControls.isInvisible = true
@@ -849,15 +853,21 @@ class EmulatorActivity : AppCompatActivity() {
 
     private fun showPauseMenu(pauseMenu: PauseMenu) {
         val options = pauseMenu.options.map { getString(it.textResource) }.toMutableList()
-        if (viewModel.emulatorState.value is EmulatorState.RunningRom) options.add("Controller touch mapping")
+        if (viewModel.emulatorState.value is EmulatorState.RunningRom) {
+            options.add(getString(R.string.multiplayer))
+            options.add("Controller touch mapping")
+        }
 
         activeOverlays.addActiveOverlay(EmulatorOverlay.PAUSE_MENU)
         AlertDialog.Builder(this)
                 .setTitle(R.string.pause)
                 .setItems(options.toTypedArray()) { _, which ->
                     val selectedOption = pauseMenu.options.getOrNull(which)
-                    if (selectedOption == null) showControllerTouchEditor()
-                    else viewModel.onPauseMenuOptionSelected(selectedOption)
+                    when {
+                        selectedOption != null -> viewModel.onPauseMenuOptionSelected(selectedOption)
+                        which == pauseMenu.options.size -> showMultiplayerDialog()
+                        else -> showControllerTouchEditor()
+                    }
                 }
                 .setOnDismissListener {
                     activeOverlays.removeActiveOverlay(EmulatorOverlay.PAUSE_MENU)
@@ -866,6 +876,19 @@ class EmulatorActivity : AppCompatActivity() {
                     viewModel.resumeEmulator()
                 }
                 .show()
+    }
+
+    private fun showMultiplayerDialog() {
+        val rom = (viewModel.emulatorState.value as? EmulatorState.RunningRom)?.rom ?: return
+        val rooms = multiplayerDialog ?: MultiplayerDialog(this, lifecycleScope) { restartForMultiplayer ->
+            activeOverlays.removeActiveOverlay(EmulatorOverlay.MULTIPLAYER)
+            if (viewModel.emulatorState.value is EmulatorState.RunningRom) {
+                if (restartForMultiplayer) viewModel.resetEmulator() else viewModel.resumeEmulator()
+            }
+        }.also { multiplayerDialog = it }
+        rooms.selectGame(rom.uri)
+        activeOverlays.addActiveOverlay(EmulatorOverlay.MULTIPLAYER)
+        rooms.show()
     }
 
     private fun showControllerTouchEditor() {
@@ -922,7 +945,7 @@ class EmulatorActivity : AppCompatActivity() {
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         if (!controllerTouchEditorOpen && !activeOverlays.hasActiveOverlays() && ::nativeInputListener.isInitialized) {
             val state = viewModel.emulatorState.value
-            val aimed = state is EmulatorState.RunningRom && state.rom.config.rightStickAim &&
+            val aimed = state is EmulatorState.RunningRom && controllerTouchProfile.aim != null &&
                 rightStickAimInput.onMotionEvent(event)
             if (nativeInputListener.onMotionEvent(event) || aimed) return true
         }
@@ -1076,6 +1099,7 @@ class EmulatorActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        multiplayerDialog?.close()
         super.onDestroy()
         frameRenderCoordinator.stop()
         presentation?.dismiss()

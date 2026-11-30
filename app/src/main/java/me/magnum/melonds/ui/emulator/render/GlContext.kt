@@ -5,6 +5,7 @@ import android.opengl.EGLConfig
 import android.opengl.EGLDisplay
 import android.opengl.EGLExt
 import android.opengl.EGLSurface
+import android.opengl.GLES30
 import android.view.Surface
 
 class GlContext(sharedEglContext: Long? = null) {
@@ -12,6 +13,7 @@ class GlContext(sharedEglContext: Long? = null) {
     private var display: EGLDisplay
     private var config: EGLConfig
     private var context: Long
+    private var stagedTextureId = 0
 
     init {
         display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
@@ -42,6 +44,18 @@ class GlContext(sharedEglContext: Long? = null) {
 
     fun swapBuffers(surface: EGLSurface) {
         EGL14.eglSwapBuffers(display, surface)
+    }
+
+    fun uploadStagedFrame(pixels: Long): Int {
+        stagedTextureId = uploadStagedFrameNative(stagedTextureId, pixels)
+        return stagedTextureId
+    }
+
+    fun deleteStagedTexture() {
+        if (stagedTextureId != 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(stagedTextureId), 0)
+            stagedTextureId = 0
+        }
     }
 
     fun release() {
@@ -97,6 +111,7 @@ class GlContext(sharedEglContext: Long? = null) {
     private external fun createContext(display: Long, config: Long, sharedGlContext: Long): Long
     private external fun makeCurrent(display: Long, surface: Long, context: Long): Boolean
     private external fun destroyContext(display: Long, context: Long)
+    private external fun uploadStagedFrameNative(textureId: Int, pixels: Long): Int
 
     class GlContextException(message: String) : Exception(message)
 }

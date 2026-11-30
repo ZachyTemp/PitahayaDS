@@ -117,7 +117,7 @@ object MelonEmulator {
 
     external fun setRightStickAim(x: Float, y: Float)
 
-    external fun setAimArea(x: Int, y: Int, halfWidth: Int, halfHeight: Int)
+    external fun setAimArea(x: Int, y: Int, halfWidth: Int, halfHeight: Int, speed: Float, shortSwipes: Boolean)
 
     external fun tapControllerTouchPoint(x: Int, y: Int)
 
