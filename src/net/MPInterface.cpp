@@ -18,6 +18,9 @@
 
 #include "MPInterface.h"
 #include "LocalMP.h"
+#ifdef __ANDROID__
+#include "MultiplayerRoom.h"
+#endif
 // #include "LAN.h"
 
 namespace melonDS
@@ -44,6 +47,16 @@ public:
 std::unique_ptr<MPInterface> MPInterface::Current(std::make_unique<DummyMP>());
 MPInterfaceType MPInterface::CurrentType = MPInterface_Dummy;
 
+
+MPInterface& MPInterface::Get()
+{
+    if (threadInterface) return *threadInterface;
+#ifdef __ANDROID__
+    return MultiplayerRoom::Interface();
+#else
+    return *Current;
+#endif
+}
 
 void MPInterface::Set(MPInterfaceType type)
 {

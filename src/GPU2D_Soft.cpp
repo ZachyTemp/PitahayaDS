@@ -144,6 +144,14 @@ void SoftRenderer::DrawScanline(u32 line, Unit* unit)
     if (line == 0 && CurUnit->CaptureCnt & (1 << 31) && !forceblank)
         CurUnit->CaptureLatch = true;
 
+    const bool capture = CurUnit->Num == 0 && CurUnit->CaptureLatch;
+    if (GPU.SkipRender && !capture)
+    {
+        if (!forceblank)
+            AdvanceHiddenScanline(line);
+        return;
+    }
+
     if (CurUnit->Num == 0)
     {
         if (!GPU.GPU3D.IsRendererAccelerated())
@@ -167,12 +175,18 @@ void SoftRenderer::DrawScanline(u32 line, Unit* unit)
         return;
     }
 
-    u32 dispmode = CurUnit->DispCnt >> 16;
-    dispmode &= (CurUnit->Num ? 0x1 : 0x3);
-
     // always render regular graphics
     DrawScanline_BGOBJ(line);
     CurUnit->UpdateMosaicCounters(line);
+
+    if (GPU.SkipRender)
+    {
+        CaptureScanline(line);
+        return;
+    }
+
+    u32 dispmode = CurUnit->DispCnt >> 16;
+    dispmode &= (CurUnit->Num ? 0x1 : 0x3);
 
     switch (dispmode)
     {
@@ -234,21 +248,8 @@ void SoftRenderer::DrawScanline(u32 line, Unit* unit)
         break;
     }
 
-    // capture
-    if ((CurUnit->Num == 0) && CurUnit->CaptureLatch)
-    {
-        u32 capwidth, capheight;
-        switch ((CurUnit->CaptureCnt >> 20) & 0x3)
-        {
-        case 0: capwidth = 128; capheight = 128; break;
-        case 1: capwidth = 256; capheight = 64;  break;
-        case 2: capwidth = 256; capheight = 128; break;
-        case 3: capwidth = 256; capheight = 192; break;
-        }
-
-        if (line < capheight)
-            DoCapture(line, capwidth);
-    }
+    if (capture)
+        CaptureScanline(line);
 
     u32 masterBrightness = CurUnit->MasterBrightness;
 
@@ -303,6 +304,14 @@ void SoftRenderer::DrawScanline(u32 line, Unit* unit)
 
         *(u64*)&dst[i] = c | ((c & 0x00C0C0C000C0C0C0) >> 6) | 0xFF000000FF000000;
     }
+}
+
+void SoftRenderer::CaptureScanline(u32 line)
+{
+    constexpr u32 heights[] = {128, 64, 128, 192};
+    const u32 size = (CurUnit->CaptureCnt >> 20) & 0x3;
+    if (line < heights[size])
+        DoCapture(line, size == 0 ? 128 : 256);
 }
 
 void SoftRenderer::VBlankEnd(Unit* unitA, Unit* unitB)
@@ -689,6 +698,46 @@ void SoftRenderer::DrawScanlineBGMode7(u32 line)
     }
 }
 
+static void AdvanceBackgroundMosaic(Unit& unit)
+{
+    if (unit.BGMosaicY >= unit.BGMosaicYMax)
+    {
+        unit.BGMosaicY = 0;
+        unit.BGMosaicYMax = unit.BGMosaicSize[1];
+    }
+    else
+        unit.BGMosaicY++;
+}
+
+void SoftRenderer::AdvanceHiddenScanline(u32 line)
+{
+    Unit& unit = *CurUnit;
+    const u32 dispCnt = unit.DispCnt;
+    if (!(dispCnt & (1 << 7)))
+    {
+        // The last horizontal boundary sets the window bit for the next scanline.
+        if (dispCnt & (1 << 13))
+            unit.Win0Active = (unit.Win0Active & ~2u) | (unit.Win0Coords[0] > unit.Win0Coords[1] ? 2u : 0u);
+        if (dispCnt & (1 << 14))
+            unit.Win1Active = (unit.Win1Active & ~2u) | (unit.Win1Coords[0] > unit.Win1Coords[1] ? 2u : 0u);
+
+        const u32 bgMode = dispCnt & 7;
+        if ((dispCnt & (1 << 10)) && bgMode >= 2 && bgMode != 3 && bgMode != 7)
+        {
+            unit.BGXRefInternal[0] += unit.BGRotB[0];
+            unit.BGYRefInternal[0] += unit.BGRotD[0];
+        }
+        if ((dispCnt & (1 << 11)) && bgMode >= 1 && bgMode <= 5)
+        {
+            unit.BGXRefInternal[1] += unit.BGRotB[1];
+            unit.BGYRefInternal[1] += unit.BGRotD[1];
+        }
+
+        AdvanceBackgroundMosaic(unit);
+    }
+    unit.UpdateMosaicCounters(line);
+}
+
 void SoftRenderer::DrawScanline_BGOBJ(u32 line)
 {
     // forced blank disables BG/OBJ compositing
@@ -716,6 +765,12 @@ void SoftRenderer::DrawScanline_BGOBJ(u32 line)
             *(u64*)&BGOBJLine[i] = backdrop;
     }
 
+    if (GPU.NetSync)
+    {
+        // Capture must not depend on whether the replica drew the other engine.
+        memset(&BGOBJLine[256], 0, 256 * sizeof(u32));
+    }
+
     if (CurUnit->DispCnt & 0xE000)
         CurUnit->CalculateWindowMask(line, WindowMask, OBJWindow[CurUnit->Num]);
     else
@@ -741,6 +796,11 @@ void SoftRenderer::DrawScanline_BGOBJ(u32 line)
 
     if (!GPU.GPU3D.IsRendererAccelerated())
     {
+        // With no blend targets or effects, every composite would return
+        // the existing top pixel.
+        if (!CurUnit->BlendCnt)
+            return;
+
         for (int i = 0; i < 256; i++)
         {
             u32 val1 = BGOBJLine[i];
@@ -841,21 +901,7 @@ void SoftRenderer::DrawScanline_BGOBJ(u32 line)
         }
     }
 
-    if (CurUnit->BGMosaicY >= CurUnit->BGMosaicYMax)
-    {
-        CurUnit->BGMosaicY = 0;
-        CurUnit->BGMosaicYMax = CurUnit->BGMosaicSize[1];
-    }
-    else
-        CurUnit->BGMosaicY++;
-
-    /*if (OBJMosaicY >= OBJMosaicYMax)
-    {
-        OBJMosaicY = 0;
-        OBJMosaicYMax = OBJMosaicSize[1];
-    }
-    else
-        OBJMosaicY++;*/
+    AdvanceBackgroundMosaic(*CurUnit);
 }
 
 
@@ -1610,6 +1656,10 @@ void SoftRenderer::DrawSprites(u32 line, Unit* unit)
     {
         auto objDirty = GPU.VRAMDirty_BOBJ.DeriveState(GPU.VRAMMap_BOBJ, GPU);
         GPU.MakeVRAMFlat_BOBJCoherent(objDirty);
+
+        // Only the main engine's sprites can contribute to display capture.
+        if (GPU.SkipRender)
+            return;
     }
 
     NumSprites[CurUnit->Num] = 0;

@@ -628,7 +628,7 @@ void SPUChannel::NextSample_Noise()
     }
 }
 
-template<u32 type>
+template<u32 type, bool produceOutput>
 s32 SPUChannel::Run(u32 cycles)
 {
     if (!(Cnt & (1<<31))) return 0;
@@ -670,6 +670,11 @@ s32 SPUChannel::Run(u32 cycles)
 
         if (!(Cnt & (1<<31))) break;
     }
+
+    // Keep sample history and channel timing in case capture is enabled later.
+    // The hidden console can skip calculation of the unused output value.
+    if constexpr (!produceOutput)
+        return 0;
 
     s32 val = (s32)CurSample;
 
@@ -852,6 +857,20 @@ void SPUCaptureUnit::Run(u32 cycles, s32 sample)
 
 void SPU::Mix(u32 spucycles)
 {
+    // The second NetSync console still advances channels and the microphone.
+    // Its stereo mix only needs to be evaluated when the DS captures it to RAM.
+    if (!HostOutputEnabled && NDS.ConsoleType == 0 && !((Capture[0].Cnt | Capture[1].Cnt) & 0x80))
+    {
+        if (Cnt & 0x8000)
+        {
+            for (auto& channel : Channels)
+                channel.DoRun<false>(spucycles);
+        }
+        NDS.Mic.Advance(spucycles << 1);
+        NDS.ScheduleEvent(Event_SPU, true, MixInterval, 0, MixInterval >> 1);
+        return;
+    }
+
     s32 left = 0, right = 0;
     s32 leftoutput = 0, rightoutput = 0;
 
@@ -993,31 +1012,37 @@ void SPU::Mix(u32 spucycles)
         ((DSi&)NDS).I2S.SampleClock(output);
     }
 
-    // The original DS and DS lite degrade the output from 16 to 10 bit before output
-    if (Degrade10Bit)
+    if (HostOutputEnabled)
     {
-        output[0] &= 0xFFC0;
-        output[1] &= 0xFFC0;
+        // The original DS and DS lite degrade the output from 16 to 10 bit before output
+        if (Degrade10Bit)
+        {
+            output[0] &= 0xFFC0;
+            output[1] &= 0xFFC0;
+        }
+
+        BlipTimer += spucycles;
+
+        if (output[0] != OutputLastSamples[0])
+            blip_add_delta(BlipLeft, BlipTimer, (int) output[0] - OutputLastSamples[0]);
+        if (output[1] != OutputLastSamples[1])
+            blip_add_delta(BlipRight, BlipTimer, (int) output[1] - OutputLastSamples[1]);
+
+        OutputLastSamples[0] = output[0];
+        OutputLastSamples[1] = output[1];
+
+        if (BlipTimer >= 512 * 128)
+            BufferAudio();
     }
-
-    BlipTimer += spucycles;
-
-    if (output[0] != OutputLastSamples[0])
-        blip_add_delta(BlipLeft, BlipTimer, (int) output[0] - OutputLastSamples[0]);
-    if (output[1] != OutputLastSamples[1])
-        blip_add_delta(BlipRight, BlipTimer, (int) output[1] - OutputLastSamples[1]);
-
-    OutputLastSamples[0] = output[0];
-    OutputLastSamples[1] = output[1];
-
-    if (BlipTimer >= 512 * 128)
-        BufferAudio();
 
     NDS.ScheduleEvent(Event_SPU, true, MixInterval, 0, MixInterval >> 1);
 }
 
 void SPU::BufferAudio()
 {
+    if (!HostOutputEnabled)
+        return;
+
     blip_end_frame(BlipLeft, BlipTimer);
     blip_end_frame(BlipRight, BlipTimer);
     BlipTimer = 0;

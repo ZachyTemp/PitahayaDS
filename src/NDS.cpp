@@ -529,6 +529,8 @@ void NDS::Reset()
         evt.Param = 0;
     }
     SchedListMask = 0;
+    NextScheduledEvent = UINT64_MAX;
+    NextScheduledEventDirty = false;
 
     KeyInput = 0x007F03FF;
     KeyCnt[0] = 0;
@@ -704,6 +706,8 @@ bool NDS::DoSavestate(Savestate* file)
         file->Var32(&evt.Param);
     }
     file->Var32(&SchedListMask);
+    if (!file->Saving)
+        NextScheduledEventDirty = true;
     file->Var64(&ARM9Timestamp);
     file->Var64(&ARM9Target);
     file->Var64(&ARM7Timestamp);
@@ -810,25 +814,29 @@ void NDS::SetARM9BIOS(const std::array<u8, ARM9BIOSSize>& bios) noexcept
     ARM9BIOSNative = CRC32(ARM9BIOS.data(), ARM9BIOS.size()) == ARM9BIOSCRC32;
 }
 
+u64 NDS::GetNextScheduledEvent()
+{
+    if (NextScheduledEventDirty)
+    {
+        static_assert(Event_MAX < 32);
+        constexpr u32 EventMask = (1u << Event_MAX) - 1;
+        NextScheduledEvent = UINT64_MAX;
+        for (u32 pending = SchedListMask & EventMask; pending; pending &= pending - 1)
+        {
+            const unsigned event = __builtin_ctz(pending);
+            NextScheduledEvent = std::min(NextScheduledEvent, SchedList[event].Timestamp);
+        }
+        NextScheduledEventDirty = false;
+    }
+    return NextScheduledEvent;
+}
+
 u64 NDS::NextTarget()
 {
-    u64 minEvent = UINT64_MAX;
-
-    u32 mask = SchedListMask;
-    for (int i = 0; i < Event_MAX; i++)
-    {
-        if (!mask) break;
-        if (mask & 0x1)
-        {
-            if (SchedList[i].Timestamp < minEvent)
-                minEvent = SchedList[i].Timestamp;
-        }
-
-        mask >>= 1;
-    }
-
-    u64 max = SysTimestamp + kMaxIterationCycles;
-
+    const u64 minEvent = GetNextScheduledEvent();
+    // An 8 us Wi-Fi timer tick is 268–269 DS cycles. In NetSync,
+    // let the normal event margin reach that tick in a single iteration.
+    const u64 max = SysTimestamp + (GPU.NetSync ? 268 : kMaxIterationCycles);
     if (minEvent < max + kIterationCycleMargin)
         return minEvent;
 
@@ -838,113 +846,95 @@ u64 NDS::NextTarget()
 void NDS::RunSystem(u64 timestamp)
 {
     SysTimestamp = timestamp;
+    if (GetNextScheduledEvent() > timestamp)
+        return;
 
-    u32 mask = SchedListMask;
-    for (int i = 0; i < Event_MAX; i++)
+    // Take a snapshot of the active events and visit them in hardware order.
+    constexpr u32 EventMask = (1u << Event_MAX) - 1;
+    for (u32 pending = SchedListMask & EventMask; pending; pending &= pending - 1)
     {
-        if (!mask) break;
-        if (mask & 0x1)
+        const unsigned event = __builtin_ctz(pending);
+        SchedEvent& evt = SchedList[event];
+        if (evt.Timestamp <= SysTimestamp)
         {
-            SchedEvent& evt = SchedList[i];
-
-            if (evt.Timestamp <= SysTimestamp)
-            {
-                SchedListMask &= ~(1<<i);
-
-                EventFunc func = evt.Funcs[evt.FuncID];
-                func(evt.That, evt.Param);
-            }
+            SchedListMask &= ~(1u << event);
+            NextScheduledEventDirty = true;
+            EventFunc func = evt.Funcs[evt.FuncID];
+            func(evt.That, evt.Param);
         }
-
-        mask >>= 1;
     }
 }
 
 u64 NDS::NextTargetSleep()
 {
     u64 minEvent = UINT64_MAX;
-
-    u32 mask = SchedListMask;
-    for (int i = 0; i < Event_MAX; i++)
-    {
-        if (!mask) break;
-        if (i == Event_SPU || i == Event_RTC)
-        {
-            if (mask & 0x1)
-            {
-                if (SchedList[i].Timestamp < minEvent)
-                    minEvent = SchedList[i].Timestamp;
-            }
-        }
-
-        mask >>= 1;
-    }
-
+    if (SchedListMask & (1u << Event_SPU))
+        minEvent = SchedList[Event_SPU].Timestamp;
+    if (SchedListMask & (1u << Event_RTC))
+        minEvent = std::min(minEvent, SchedList[Event_RTC].Timestamp);
     return minEvent;
 }
 
 void NDS::RunSystemSleep(u64 timestamp)
 {
-    u64 offset = timestamp - SysTimestamp;
+    const u64 offset = timestamp - SysTimestamp;
     SysTimestamp = timestamp;
+    NextScheduledEventDirty = true;
 
-    u32 mask = SchedListMask;
-    for (int i = 0; i < Event_MAX; i++)
+    constexpr u32 EventMask = (1u << Event_MAX) - 1;
+    for (u32 pending = SchedListMask & EventMask; pending; pending &= pending - 1)
     {
-        if (!mask) break;
-        if (i == Event_RTC)
+        const unsigned event = __builtin_ctz(pending);
+        SchedEvent& evt = SchedList[event];
+        if (evt.Timestamp > SysTimestamp)
+            continue;
+
+        if (event == Event_RTC)
         {
-            if (mask & 0x1)
-            {
-                SchedEvent& evt = SchedList[i];
-
-                if (evt.Timestamp <= SysTimestamp)
-                {
-                    SchedListMask &= ~(1<<i);
-
-                    EventFunc func = evt.Funcs[evt.FuncID];
-                    func(evt.That, evt.Param);
-                }
-            }
+            SchedListMask &= ~(1u << event);
+            EventFunc func = evt.Funcs[evt.FuncID];
+            func(evt.That, evt.Param);
         }
-        else if (mask & 0x1)
+        else
         {
-            if (SchedList[i].Timestamp <= SysTimestamp)
-            {
-                SchedList[i].Timestamp += offset;
-            }
+            evt.Timestamp += offset;
         }
-
-        mask >>= 1;
     }
 }
 
-template <CPUExecuteMode cpuMode>
-u32 NDS::RunFrame()
+void NDS::BeginFrame()
 {
     Current = this;
 
     FrameStartTimestamp = SysTimestamp;
+    SleepFrameTarget = SysTimestamp + 560190;
+    FrameGraphicsStarted = false;
 
     GPU.TotalScanlines = 0;
 
     LagFrameFlag = true;
-    bool runFrame = Running && !(CPUStop & CPUStop_Sleep);
-    while (Running)
-    {
-        u64 frametarget = SysTimestamp + 560190;
+}
 
+template <CPUExecuteMode cpuMode>
+bool NDS::RunSlice(u64 targetSysTimestamp)
+{
+    Current = this;
+
+    while (Running && GPU.TotalScanlines == 0 && SysTimestamp < targetSysTimestamp)
+    {
         if (CPUStop & CPUStop_Sleep)
         {
             // we are running in sleep mode
             // we still need to run the RTC during this mode
             // we also keep outputting audio, so that frontends using audio sync don't skyrocket to 1000+FPS
+            u64 frametarget = SleepFrameTarget;
+            u64 slicetarget = std::min(frametarget, targetSysTimestamp);
 
-            while (Running && (SysTimestamp < frametarget))
+            while (Running && (SysTimestamp < slicetarget))
             {
                 u64 target = NextTargetSleep();
-                if (target > frametarget)
-                    target = frametarget;
+                if (target > slicetarget)
+                    target = slicetarget;
 
                 ARM9Timestamp = target << ARM9ClockShift;
                 ARM7Timestamp = target;
@@ -958,23 +948,30 @@ u32 NDS::RunFrame()
             }
 
             if (SysTimestamp >= frametarget)
+            {
                 GPU.BlankFrame();
+                SleepFrameTarget = SysTimestamp + 560190;
+            }
         }
         else
         {
-            if (cpuMode == CPUExecuteMode::InterpreterGDB)
+            if (!FrameGraphicsStarted)
             {
-                ARM9.CheckGdbIncoming();
-                ARM7.CheckGdbIncoming();
+                if (cpuMode == CPUExecuteMode::InterpreterGDB)
+                {
+                    ARM9.CheckGdbIncoming();
+                    ARM7.CheckGdbIncoming();
+                }
+
+                if (!(CPUStop & CPUStop_Wakeup))
+                {
+                    GPU.StartFrame();
+                }
+                CPUStop &= ~CPUStop_Wakeup;
+                FrameGraphicsStarted = true;
             }
 
-            if (!(CPUStop & CPUStop_Wakeup))
-            {
-                GPU.StartFrame();
-            }
-            CPUStop &= ~CPUStop_Wakeup;
-
-            while (Running && GPU.TotalScanlines==0)
+            while (Running && GPU.TotalScanlines == 0 && SysTimestamp < targetSysTimestamp)
             {
                 u64 target = NextTarget();
                 ARM9Target = target << ARM9ClockShift;
@@ -1038,25 +1035,53 @@ u32 NDS::RunFrame()
 
                 if (CPUStop & CPUStop_Sleep)
                 {
+                    FrameGraphicsStarted = false;
+                    SleepFrameTarget = SysTimestamp + 560190;
                     break;
                 }
             }
         }
-
-        if (GPU.TotalScanlines == 0)
-            continue;
-
-#ifdef DEBUG_CHECK_DESYNC
-        Log(LogLevel::Debug, "[%08X%08X] ARM9=%ld, ARM7=%ld, GPU=%ld\n",
-            (u32)(SysTimestamp>>32), (u32)SysTimestamp,
-            (ARM9Timestamp>>1)-SysTimestamp,
-            ARM7Timestamp-SysTimestamp,
-            GPU.GPU3D.Timestamp-SysTimestamp);
-#endif
-        break;
     }
 
-    // Ensure the last audio samples produced for this frame are available to the frontend immediately
+    return !Running || (GPU.TotalScanlines != 0);
+}
+
+bool NDS::RunSlice(u64 targetSysTimestamp)
+{
+#ifdef JIT_ENABLED
+    if (EnableJIT)
+        return RunSlice<CPUExecuteMode::JIT>(targetSysTimestamp);
+    else
+#endif
+#ifdef GDBSTUB_ENABLED
+    if (EnableGDBStub)
+    {
+        return RunSlice<CPUExecuteMode::InterpreterGDB>(targetSysTimestamp);
+    } else
+#endif
+    {
+        return RunSlice<CPUExecuteMode::Interpreter>(targetSysTimestamp);
+    }
+}
+
+u64 NDS::GetSysTimestamp() const noexcept
+{
+    return SysTimestamp;
+}
+
+u32 NDS::EndFrame()
+{
+    Current = this;
+
+#ifdef DEBUG_CHECK_DESYNC
+    Log(LogLevel::Debug, "[%08X%08X] ARM9=%ld, ARM7=%ld, GPU=%ld\n",
+        (u32)(SysTimestamp>>32), (u32)SysTimestamp,
+        (ARM9Timestamp>>1)-SysTimestamp,
+        ARM7Timestamp-SysTimestamp,
+        GPU.GPU3D.Timestamp-SysTimestamp);
+#endif
+
+    // Signal to the SPU that it should read out the buffered audio from blip-buf to a buffer for the frontend to consume
     SPU.BufferAudio();
 
     // In the context of TASes, frame count is traditionally the primary measure of emulated time,
@@ -1073,20 +1098,9 @@ u32 NDS::RunFrame()
 
 u32 NDS::RunFrame()
 {
-#ifdef JIT_ENABLED
-    if (EnableJIT)
-        return RunFrame<CPUExecuteMode::JIT>();
-    else
-#endif
-#ifdef GDBSTUB_ENABLED
-    if (EnableGDBStub)
-    {
-        return RunFrame<CPUExecuteMode::InterpreterGDB>();
-    } else
-#endif
-    {
-        return RunFrame<CPUExecuteMode::Interpreter>();
-    }
+    BeginFrame();
+    while (!RunSlice(UINT64_MAX)) {}
+    return EndFrame();
 }
 
 void NDS::Reschedule(u64 target)
@@ -1149,13 +1163,16 @@ void NDS::ScheduleEvent(u32 id, bool periodic, s32 delay, u32 funcid, u32 param)
     evt.Param = param;
 
     SchedListMask |= (1<<id);
+    NextScheduledEvent = std::min(NextScheduledEvent, evt.Timestamp);
 
     Reschedule(evt.Timestamp);
 }
 
 void NDS::CancelEvent(u32 id)
 {
-    SchedListMask &= ~(1<<id);
+    if ((SchedListMask & (1u << id)) && SchedList[id].Timestamp == NextScheduledEvent)
+        NextScheduledEventDirty = true;
+    SchedListMask &= ~(1u << id);
 }
 
 

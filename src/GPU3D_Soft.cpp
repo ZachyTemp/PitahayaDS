@@ -1761,6 +1761,11 @@ void SoftRenderer::VCount144(GPU& gpu)
 
 void SoftRenderer::RenderFrame(GPU& gpu)
 {
+    if (gpu.SkipRender && !(gpu.GPU2D_A.CaptureCnt & (1u << 31)))
+    {
+        PreviousFrameSkipped = true;
+        return;
+    }
     auto textureDirty = gpu.VRAMDirty_Texture.DeriveState(gpu.VRAMMap_Texture, gpu);
     auto texPalDirty = gpu.VRAMDirty_TexPal.DeriveState(gpu.VRAMMap_TexPal, gpu);
 

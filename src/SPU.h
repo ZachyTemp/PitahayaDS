@@ -134,24 +134,25 @@ public:
     void NextSample_PSG();
     void NextSample_Noise();
 
-    template<u32 type> s32 Run(u32 cycles);
+    template<u32 type, bool produceOutput> s32 Run(u32 cycles);
 
+    template<bool produceOutput = true>
     s32 DoRun(u32 cycles)
     {
         switch ((Cnt >> 29) & 0x3)
         {
-        case 0: return Run<0>(cycles); break;
-        case 1: return Run<1>(cycles); break;
-        case 2: return Run<2>(cycles); break;
+        case 0: return Run<0, produceOutput>(cycles); break;
+        case 1: return Run<1, produceOutput>(cycles); break;
+        case 2: return Run<2, produceOutput>(cycles); break;
         case 3:
             if (Num >= 14)
             {
-                return Run<4>(cycles);
+                return Run<4, produceOutput>(cycles);
                 break;
             }
             else if (Num >= 8)
             {
-                return Run<3>(cycles);
+                return Run<3, produceOutput>(cycles);
                 break;
             }
             [[fallthrough]];
@@ -255,6 +256,7 @@ public:
     int ReadOutput(s16* data, int samples);
     void SetOutputSampleRate(double rate);
     void SetOutputSkew(double skew);
+    void DisableHostOutput() noexcept { HostOutputEnabled = false; }
 
     u8 Read8(u32 addr);
     u16 Read16(u32 addr);
@@ -267,6 +269,7 @@ private:
     u32 OutputBufferSize = 0;
     double OutputSampleRate;
     double OutputSkew = 1.0;
+    bool HostOutputEnabled = true;
     melonDS::NDS& NDS;
 
     blip_t* BlipLeft;

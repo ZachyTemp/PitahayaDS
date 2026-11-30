@@ -403,6 +403,10 @@ public: // TODO: Encapsulate the rest of these members
     std::unique_ptr<GBACart::CartCommon> EjectGBACart() { return GBACartSlot.EjectCart(); }
 
     u32 RunFrame();
+    void BeginFrame();
+    bool RunSlice(u64 targetSysTimestamp);
+    u32 EndFrame();
+    u64 GetSysTimestamp() const noexcept;
 
     bool IsRunning() const noexcept { return Running; }
 
@@ -498,6 +502,8 @@ public: // TODO: Encapsulate the rest of these members
 protected:
     void InitTimings();
     u32 SchedListMask;
+    u64 NextScheduledEvent = UINT64_MAX;
+    bool NextScheduledEventDirty = false;
     u64 SysTimestamp;
     u8 WRAMCnt;
     u8 PostFlag9;
@@ -525,6 +531,9 @@ protected:
     bool RunningGame;
     u64 LastSysClockCycles;
     u64 FrameStartTimestamp;
+    u64 SleepFrameTarget = 0;
+    bool FrameGraphicsStarted = false;
+    u64 GetNextScheduledEvent();
     u64 NextTarget();
     u64 NextTargetSleep();
     void CheckKeyIRQ(u32 cpu, u32 oldkey, u32 newkey);
@@ -544,7 +553,7 @@ protected:
     void SetGBASlotTimings();
     void EnterSleepMode();
     template <CPUExecuteMode cpuMode>
-    u32 RunFrame();
+    bool RunSlice(u64 targetSysTimestamp);
 
 public:
     NDS(NDSArgs&& args, void* userdata = nullptr) noexcept : NDS(std::move(args), 0, userdata) {}

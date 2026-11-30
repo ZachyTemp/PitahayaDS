@@ -180,6 +180,11 @@ if (NOT MSVC)
 
     target_compile_options(core PUBLIC -fwrapv)
 
+    if (ANDROID)
+        target_compile_options(core PRIVATE "$<$<AND:$<CONFIG:RelWithDebInfo>,$<COMPILE_LANGUAGE:C,CXX>>:-O3;-flto=thin>")
+        target_link_options(core INTERFACE "$<$<CONFIG:RelWithDebInfo>:-flto=thin>")
+    endif()
+
     target_compile_options(core PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-Wno-invalid-offsetof>")
     # These warnings are excessive, and are only triggered in the ARMJIT code
     # (which is fundamentally non-portable, so this is fine)

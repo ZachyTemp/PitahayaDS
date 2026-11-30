@@ -880,18 +880,21 @@ void GPU::StartHBlank(u32 line) noexcept
     DispStat[0] |= (1<<1);
     DispStat[1] |= (1<<1);
 
+    // Resume scanline work permanently if the game asks for display capture.
+    if (SkipHiddenDisplay && (GPU2D_A.CaptureCnt & (1u << 31)))
+        SkipHiddenDisplay = false;
     if (VCount < 192)
     {
         // draw
         // note: this should start 48 cycles after the scanline start
-        if (line < 192)
+        if (line < 192 && !SkipHiddenDisplay)
         {
             GPU2D_Renderer->DrawScanline(line, &GPU2D_A);
             GPU2D_Renderer->DrawScanline(line, &GPU2D_B);
         }
 
         // sprites are pre-rendered one scanline in advance
-        if (line < 191)
+        if (line < 191 && !SkipHiddenDisplay)
         {
             GPU2D_Renderer->DrawSprites(line+1, &GPU2D_A);
             GPU2D_Renderer->DrawSprites(line+1, &GPU2D_B);
@@ -903,7 +906,7 @@ void GPU::StartHBlank(u32 line) noexcept
     {
         GPU3D.VCount215(*this);
     }
-    else if (VCount == 262)
+    else if (VCount == 262 && !SkipHiddenDisplay)
     {
         GPU2D_Renderer->DrawSprites(0, &GPU2D_A);
         GPU2D_Renderer->DrawSprites(0, &GPU2D_B);

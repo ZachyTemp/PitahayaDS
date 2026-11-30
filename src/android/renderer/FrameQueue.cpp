@@ -1,5 +1,17 @@
 #include "FrameQueue.h"
 #include <Platform.h>
+#include <cstring>
+
+void Frame::stageSoftwareFrame(const u32* topScreen, const u32* bottomScreen)
+{
+    if (!stagedPixels)
+        stagedPixels = std::make_unique<u32[]>(SOFTWARE_FRAME_WIDTH * SOFTWARE_FRAME_HEIGHT);
+
+    constexpr int screenPixels = SOFTWARE_FRAME_WIDTH * SOFTWARE_SCREEN_HEIGHT;
+    memcpy(stagedPixels.get(), topScreen, screenPixels * sizeof(u32));
+    memcpy(stagedPixels.get() + screenPixels + 2 * SOFTWARE_FRAME_WIDTH,
+           bottomScreen, screenPixels * sizeof(u32));
+}
 
 FrameQueue::FrameQueue()
 {

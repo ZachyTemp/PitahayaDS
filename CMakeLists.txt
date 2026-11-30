@@ -73,6 +73,10 @@ cmake_dependent_option(ENABLE_LTO "Enable link-time optimizations" OFF "IPO_SUPP
 
 if (ENABLE_LTO_RELEASE)
     set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+    if (ANDROID)
+        # The Android package builds the native release as RelWithDebInfo.
+        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO TRUE)
+    endif()
 endif()
 
 if (ENABLE_LTO)

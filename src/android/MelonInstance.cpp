@@ -3,6 +3,9 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <filesystem>
+#include <fstream>
+#include <limits>
+#include <unistd.h>
 #include <GLES3/gl3.h>
 #include "Args.h"
 #include "GPU3D_Compute.h"
@@ -13,6 +16,7 @@
 #include "GPU3D_OpenGL.h"
 #include "MelonDS.h"
 #include "MelonInstance.h"
+#include "net/MultiplayerRoom.h"
 #include "NDS.h"
 #include "NDSCart.h"
 #include "net/Net_Slirp.h"
@@ -55,6 +59,9 @@ MelonInstance::MelonInstance(int instanceId, std::shared_ptr<EmulatorConfigurati
         nds = new NDS(std::move(*args), this);
     }
 
+    standaloneMac = nds->SPI.GetFirmware().GetHeader().MacAddr;
+    updateMultiplayerMac();
+
     // The Android frame limiter targets 60 Hz. Configure the blip resampler
     // before either thread starts, keeping its state on the emulation thread.
     nds->SPU.SetOutputSkew(60.0 / 59.8260982880808);
@@ -86,6 +93,7 @@ MelonInstance::MelonInstance(int instanceId, std::shared_ptr<EmulatorConfigurati
 
 MelonInstance::~MelonInstance()
 {
+    stopFrameSync();
     frameQueue.clear();
     net->UnregisterInstance(instanceId);
     delete nds;
@@ -259,8 +267,262 @@ void MelonInstance::start()
     screenshotRenderer->init();
 }
 
+void MelonInstance::updateMultiplayerMac()
+{
+    auto address = standaloneMac;
+    const int player = MultiplayerRoom::LocalPlayerId();
+    if (player > 0) {
+        address[3] += player;
+        address[4] += player * 0x44;
+        address[5] += player * 0x10;
+    }
+    auto& header = nds->SPI.GetFirmware().GetHeader();
+    if (header.MacAddr != address) {
+        header.MacAddr = address;
+        header.UpdateChecksum();
+    }
+}
+
+namespace {
+class ScopedLocalRadio {
+public:
+    explicit ScopedLocalRadio(MPInterface* radio) { MPInterface::SetThreadInterface(radio); }
+    ~ScopedLocalRadio() { MPInterface::SetThreadInterface(nullptr); }
+};
+}
+
+void MelonInstance::preferNetSyncPerformanceCores()
+{
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0)
+        return;
+
+    std::array<unsigned, CPU_SETSIZE> capacity{};
+    unsigned best = 0;
+    unsigned weakest = std::numeric_limits<unsigned>::max();
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, &allowed))
+            continue;
+        auto path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpu_capacity";
+        if (!(std::ifstream(path) >> capacity[cpu]))
+            return;
+        best = std::max(best, capacity[cpu]);
+        weakest = std::min(weakest, capacity[cpu]);
+    }
+    if (!best || best == weakest)
+        return;
+
+    cpu_set_t performance;
+    CPU_ZERO(&performance);
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (capacity[cpu] == best)
+            CPU_SET(cpu, &performance);
+    }
+    if (CPU_COUNT(&performance) < 2)
+        return;
+
+    if (sched_setaffinity(0, sizeof(performance), &performance) == 0) {
+        syncAffinityThread = gettid();
+        syncPreviousAffinity = allowed;
+        Log(LogLevel::Info, "NetSync running on %d performance cores\n", CPU_COUNT(&performance));
+    }
+}
+
+void MelonInstance::restoreNetSyncAffinity()
+{
+    if (syncAffinityThread > 0) {
+        sched_setaffinity(syncAffinityThread, sizeof(syncPreviousAffinity), &syncPreviousAffinity);
+        syncAffinityThread = 0;
+    }
+
+}
+
+int MelonInstance::getRadioInstanceId() const
+{
+    if (parkedNds)
+        return NDS::Current == syncCores[1].get() ? 1 : 0;
+    return instanceId;
+}
+
+bool MelonInstance::startFrameSync()
+{
+    const auto* source = nds->GetNDSCart();
+    const int slot = MultiplayerRoom::LocalPlayerId();
+    if (consoleType != 0 || !source || slot < 0 || slot > 1)
+        return false;
+
+    const bool marioKart = std::memcmp(source->GetHeader().GameCode, "AMC", 3) == 0;
+    const auto* rom = source->GetROM();
+    const u32 length = source->GetROMLength();
+    u64 romHash = 14695981039346656037ULL;
+    for (u32 i = 0; i < length; ++i) {
+        romHash ^= rom[i];
+        romHash *= 1099511628211ULL;
+    }
+
+    std::vector<u8> peerSave;
+    const u32 saveLength = source->GetSaveMemoryLength();
+    const auto* localSave = source->GetSaveMemory();
+    if (!MultiplayerRoom::ExchangeBootSave(romHash ? romHash : 1, localSave, saveLength, peerSave))
+        return false;
+
+    std::array<std::unique_ptr<NDS>, 2> cores;
+    for (int i = 0; i < 2; ++i) {
+        NDSArgs args;
+        auto& firmwareHeader = args.Firmware.GetHeader();
+        firmwareHeader.MacAddr = DEFAULT_MAC;
+        firmwareHeader.MacAddr[5] += i;
+        firmwareHeader.UpdateChecksum();
+
+        auto cart = NDSCart::ParseROM(rom, length, this);
+        if (!cart)
+            return false;
+        auto core = std::make_unique<NDS>(std::move(args), this);
+        core->GPU.NetSync = true;
+        core->GPU.SkipRender = i != slot;
+        core->GPU.SkipHiddenDisplay = i != slot && marioKart;
+        if (i != slot)
+            core->SPU.DisableHostOutput();
+        core->SetNDSCart(std::move(cart));
+        cores[i] = std::move(core);
+    }
+
+    syncRomHash = romHash ? romHash : 1;
+    syncFrame = 0;
+    frameOpen = {};
+    localRadio = std::make_unique<DeterministicMP>();
+    ScopedLocalRadio radio(localRadio.get());
+    {
+        std::lock_guard lock(audioCoreMutex);
+        parkedNds = nds;
+        syncCores = std::move(cores);
+        syncSlot = slot;
+        nds = syncCores[slot].get();
+        touchInput = 0;
+        for (int i = 0; i < 2; ++i) {
+            auto& core = syncCores[i];
+            NDS::Current = core.get();
+            // Cart save writes are suppressed only while the solo console is parked.
+            if (saveLength)
+                core->GetNDSCart()->SetSaveMemory(i == slot ? localSave : peerSave.data(), saveLength);
+            core->Reset();
+            core->RTC.SetDateTime(2026, 1, 1, 20, 0, 0);
+            core->SetupDirectBoot("");
+            core->Start();
+        }
+        NDS::Current = nds;
+        nds->SPU.SetOutputSkew(60.0 / 59.8260982880808);
+    }
+    auto& renderer = static_cast<SoftRenderer&>(nds->GPU.GetRenderer3D());
+    renderer.SetThreaded(true, nds->GPU);
+    if (currentConfiguration->renderer == Renderer::OpenGl) {
+        const auto& settings = static_cast<const OpenGlRenderSettings&>(*currentConfiguration->renderSettings);
+        renderer.SetHalfRate3D(settings.halfRate3D);
+    } else if (currentConfiguration->renderer == Renderer::Software) {
+        const auto& settings = static_cast<const SoftwareRenderSettings&>(*currentConfiguration->renderSettings);
+        renderer.SetHalfRate3D(settings.halfRate3D);
+    }
+    currentRenderer = Renderer::Software;
+    isRenderConfigurationDirty = false;
+    preferNetSyncPerformanceCores();
+    MultiplayerRoom::SetFrameInputReader([](void* context) {
+        return static_cast<const MelonInstance*>(context)->readLocalFrameInput();
+    }, this);
+    Log(LogLevel::Info, "NetSync initialized with two local consoles (player %d)\n", slot + 1);
+    return true;
+}
+
+void MelonInstance::stopFrameSync()
+{
+    if (!parkedNds)
+        return;
+    MultiplayerRoom::SetFrameInputReader(nullptr, nullptr);
+    {
+        ScopedLocalRadio radio(localRadio.get());
+        std::lock_guard lock(audioCoreMutex);
+        nds = parkedNds;
+        for (auto& core : syncCores) {
+            NDS::Current = core.get();
+            core.reset();
+        }
+        NDS::Current = nds;
+        const u32 touch = touchInput.load(std::memory_order_relaxed);
+        applyFrameInput(*nds, {static_cast<u16>(inputMask.load(std::memory_order_relaxed)),
+            static_cast<u8>(touch), static_cast<u8>(touch >> 8), (touch >> 16) != 0});
+        parkedNds = nullptr;
+    }
+    localRadio.reset();
+    restoreNetSyncAffinity();
+    isRenderConfigurationDirty = true;
+}
+
+MultiplayerRoom::FrameInput MelonInstance::readLocalFrameInput() const
+{
+    const u32 touch = touchInput.load(std::memory_order_relaxed);
+    return {static_cast<u16>(inputMask.load(std::memory_order_relaxed) & 0x0fff),
+        static_cast<u8>(touch), static_cast<u8>(touch >> 8), (touch >> 16) != 0};
+}
+
+void MelonInstance::applyFrameInput(NDS& core, const MultiplayerRoom::FrameInput& input)
+{
+    core.SetKeyMask(input.keys);
+    if (input.touching)
+        core.TouchScreen(input.x, input.y);
+    else
+        core.ReleaseScreen();
+}
+
+u32 MelonInstance::runSynchronizedFrame(const std::array<MultiplayerRoom::FrameInput, 2>& inputs)
+{
+    ScopedLocalRadio radio(localRadio.get());
+    u32 lines = 263;
+    for (int i = 0; i < 2; ++i) {
+        auto& core = *syncCores[i];
+        NDS::Current = &core;
+        applyFrameInput(core, inputs[i]);
+        if (!frameOpen[i]) {
+            core.BeginFrame();
+            frameOpen[i] = true;
+        }
+    }
+    constexpr u64 sliceCycles = 1072;
+    bool primaryFinished = false;
+    while (!primaryFinished) {
+        if (!syncCores[0]->IsRunning() || !syncCores[1]->IsRunning()) {
+            MultiplayerRoom::Stop();
+            break;
+        }
+        const u64 target = std::min(syncCores[0]->GetSysTimestamp(),
+                                    syncCores[1]->GetSysTimestamp()) + sliceCycles;
+        for (int i = 0; i < 2; ++i) {
+            auto& core = *syncCores[i];
+            if (core.RunSlice(target)) {
+                const auto count = core.EndFrame();
+                if (i == syncSlot)
+                    lines = count;
+                if (i == 0) {
+                    frameOpen[0] = false;
+                    primaryFinished = true;
+                } else {
+                    core.BeginFrame();
+                    core.RunSlice(target);
+                }
+            }
+        }
+    }
+    syncFrame++;
+    NDS::Current = nds;
+    return lines;
+}
+
 void MelonInstance::reset()
 {
+    if (MultiplayerRoom::FrameSyncEnabled()) {
+        syncStartRequested = true;
+        return;
+    }
+    stopFrameSync();
+    updateMultiplayerMac();
     nds->Reset();
     setBatteryLevels();
     setDateTime();
@@ -283,7 +545,23 @@ void MelonInstance::reset()
 
 u32 MelonInstance::runFrame()
 {
-    if (isRenderConfigurationDirty)
+    if (syncStartRequested.exchange(false) && MultiplayerRoom::FrameSyncEnabled() && !parkedNds) {
+        if (!startFrameSync()) {
+            MultiplayerRoom::Stop();
+            Log(LogLevel::Error, "NetSync requires a Nintendo DS game\n");
+        }
+    }
+    if (parkedNds && (!MultiplayerRoom::FrameSyncEnabled() || (syncFrame > 0 && MultiplayerRoom::Peers().size() != 2)))
+        stopFrameSync();
+    std::array<MultiplayerRoom::FrameInput, 2> syncInputs;
+    if (parkedNds && !MultiplayerRoom::ExchangeFrameInput(syncFrame, syncRomHash, {}, syncInputs))
+        return 0;
+    const bool useLocalMultiplayerGraphics = MultiplayerRoom::IsConnected() && !MultiplayerRoom::FrameSyncEnabled();
+    if (localMultiplayerGraphics != useLocalMultiplayerGraphics) {
+        localMultiplayerGraphics = useLocalMultiplayerGraphics;
+        isRenderConfigurationDirty = true;
+    }
+    if (isRenderConfigurationDirty && !parkedNds)
     {
         updateRenderer();
         isRenderConfigurationDirty = false;
@@ -311,23 +589,29 @@ u32 MelonInstance::runFrame()
     }
 
     Frame* renderFrame = frameQueue.getRenderFrame();
+    const bool isRendererAccelerated = nds->GPU.GetRenderer3D().Accelerated;
+    renderFrame->staged = parkedNds && !isRendererAccelerated;
 
-    EGLDisplay currentDisplay = eglGetCurrentDisplay();
-    // Delete old render fence
-    if (renderFrame->renderFence)
+    EGLDisplay currentDisplay = EGL_NO_DISPLAY;
+    if (!renderFrame->staged)
     {
-        eglDestroySyncKHR(currentDisplay, renderFrame->renderFence);
-        renderFrame->renderFence = 0;
-    }
+        currentDisplay = eglGetCurrentDisplay();
+        // Delete old render fence
+        if (renderFrame->renderFence)
+        {
+            eglDestroySyncKHR(currentDisplay, renderFrame->renderFence);
+            renderFrame->renderFence = 0;
+        }
 
-    // Ensure presentation is finished
-    if (renderFrame->presentFence)
-    {
-        eglWaitSyncKHR(currentDisplay, renderFrame->presentFence, 0);
-    }
+        // Ensure presentation is finished
+        if (renderFrame->presentFence)
+        {
+            eglWaitSyncKHR(currentDisplay, renderFrame->presentFence, 0);
+        }
 
-    // Validate frame after ensuring that the frame has finished presenting
-    frameQueue.validateRenderFrame(renderFrame, screenWidth, screenHeight * 2);
+        // Validate frame after ensuring that the frame has finished presenting
+        frameQueue.validateRenderFrame(renderFrame, screenWidth, screenHeight * 2);
+    }
 
     [[unlikely]] if (nds->GPU.GetRenderer3D().NeedsShaderCompile())
     {
@@ -341,17 +625,26 @@ u32 MelonInstance::runFrame()
         while (nds->GPU.GetRenderer3D().NeedsShaderCompile());
     }
 
-    bool isRendererAccelerated = nds->GPU.GetRenderer3D().Accelerated;
     if (isRendererAccelerated)
     {
         int backBuffer = nds->GPU.FrontBuffer ? 0 : 1;
         nds->GPU.GetRenderer3D().SetOutputTexture(backBuffer, renderFrame->frameTexture);
     }
 
-    u32 nLines = nds->RunFrame();
-    retroAchievementsManager->FrameUpdate();
+    u32 nLines = parkedNds ? runSynchronizedFrame(syncInputs) : nds->RunFrame();
+    if (!parkedNds)
+        retroAchievementsManager->FrameUpdate();
 
-    if (!isRendererAccelerated)
+    const bool isSleeping = nds->CPUStop & CPUStop_Sleep;
+    if (renderFrame->staged)
+    {
+        if (!isSleeping)
+        {
+            const auto& screens = nds->GPU.Framebuffer[nds->GPU.FrontBuffer];
+            renderFrame->stageSoftwareFrame(screens[0].get(), screens[1].get());
+        }
+    }
+    else if (!isRendererAccelerated)
     {
         int frontbuf = nds->GPU.FrontBuffer;
         if (nds->GPU.Framebuffer[frontbuf][0] && nds->GPU.Framebuffer[frontbuf][1])
@@ -362,16 +655,12 @@ u32 MelonInstance::runFrame()
             glBindTexture(GL_TEXTURE_2D, 0);
         }
     }
-    else
-    {
-        // Do nothing. Emulator already renders into the texture, which was set-up above
-    }
-
-    bool isSleeping = nds->CPUStop & CPUStop_Sleep;
     if (!isSleeping) [[likely]]
     {
-        renderFrame->renderFence = eglCreateSyncKHR(currentDisplay, EGL_SYNC_FENCE_KHR, nullptr);
-        glFlush();
+        if (!renderFrame->staged) {
+            renderFrame->renderFence = eglCreateSyncKHR(currentDisplay, EGL_SYNC_FENCE_KHR, nullptr);
+            glFlush();
+        }
         frameQueue.pushRenderedFrame(renderFrame);
     }
     else
@@ -389,7 +678,7 @@ u32 MelonInstance::runFrame()
         firmwareSave->CheckFlush();
 
     frame++;
-    bool needsRewindCapture = rewindManager.ShouldCaptureState(frame);
+    bool needsRewindCapture = !parkedNds && rewindManager.ShouldCaptureState(frame);
     bool needsScreenshot = screenshotRenderer->isScreenshotPending();
 
     if (needsRewindCapture || needsScreenshot) [[unlikely]]
@@ -412,49 +701,61 @@ void MelonInstance::stop()
 
 void MelonInstance::touchScreen(u16 x, u16 y)
 {
-    nds->TouchScreen(x, y);
+    std::lock_guard lock(audioCoreMutex);
+    touchInput = 0x10000u | (std::min<u16>(y, 191) << 8) | std::min<u16>(x, 255);
+    if (!parkedNds) nds->TouchScreen(x, y);
+    else if (syncSlot == 1) MultiplayerRoom::SendGuestInputChanged(readLocalFrameInput());
 }
 
 void MelonInstance::releaseScreen()
 {
-    nds->ReleaseScreen();
+    std::lock_guard lock(audioCoreMutex);
+    touchInput = 0;
+    if (!parkedNds) nds->ReleaseScreen();
+    else if (syncSlot == 1) MultiplayerRoom::SendGuestInputChanged(readLocalFrameInput());
 }
 
 void MelonInstance::pressKey(u32 key)
 {
+    std::lock_guard lock(audioCoreMutex);
     // Special handling for Lid input
     if (key == 16 + 7)
     {
-        nds->SetLidClosed(true);
+        if (!parkedNds) nds->SetLidClosed(true);
     }
     else
     {
         inputMask &= ~(1 << key);
-        nds->SetKeyMask(inputMask);
+        if (!parkedNds) nds->SetKeyMask(inputMask);
+        else if (syncSlot == 1) MultiplayerRoom::SendGuestInputChanged(readLocalFrameInput());
     }
 }
 
 void MelonInstance::releaseKey(u32 key)
 {
+    std::lock_guard lock(audioCoreMutex);
     // Special handling for Lid input
     if (key == 16 + 7)
     {
-        nds->SetLidClosed(false);
+        if (!parkedNds) nds->SetLidClosed(false);
     }
     else
     {
         inputMask |= (1 << key);
-        nds->SetKeyMask(inputMask);
+        if (!parkedNds) nds->SetKeyMask(inputMask);
+        else if (syncSlot == 1) MultiplayerRoom::SendGuestInputChanged(readLocalFrameInput());
     }
 }
 
 int MelonInstance::readAudioOutput(s16* buffer, int length)
 {
+    std::lock_guard lock(audioCoreMutex);
     return nds->SPU.ReadOutput(buffer, length);
 }
 
 int MelonInstance::queuedAudioFrames() const
 {
+    std::lock_guard lock(audioCoreMutex);
     return nds->SPU.GetOutputSize();
 }
 
@@ -465,6 +766,7 @@ bool MelonInstance::takeScreenshot()
 
 void MelonInstance::loadCheats(std::list<Cheat> cheats)
 {
+    if (parkedNds) return;
     std::vector<ARCode> codeList;
 
     for (auto cheat : cheats)
@@ -481,12 +783,12 @@ void MelonInstance::loadCheats(std::list<Cheat> cheats)
 
 int MelonInstance::sendNetPacket(u8* data, int length)
 {
-    return net->SendPacket(data, length, instanceId);
+    return parkedNds ? 0 : net->SendPacket(data, length, instanceId);
 }
 
 int MelonInstance::receiveNetPacket(u8* data)
 {
-    return net->RecvPacket(data, instanceId);
+    return parkedNds ? 0 : net->RecvPacket(data, instanceId);
 }
 
 Frame* MelonInstance::getPresentationFrame(std::optional<std::chrono::time_point<std::chrono::steady_clock>> deadline)
@@ -510,24 +812,28 @@ void MelonInstance::updateConfiguration(std::shared_ptr<EmulatorConfiguration> n
 
 void MelonInstance::requestNdsSaveWrite(const u8* saveData, u32 saveLength, u32 writeOffset, u32 writeLength)
 {
+    if (parkedNds) return;
     if (ndsSave)
         ndsSave->RequestFlush(saveData, saveLength, writeOffset, writeLength);
 }
 
 void MelonInstance::requestGbaSaveWrite(const u8* saveData, u32 saveLength, u32 writeOffset, u32 writeLength)
 {
+    if (parkedNds) return;
     if (gbaSave)
         gbaSave->RequestFlush(saveData, saveLength, writeOffset, writeLength);
 }
 
 void MelonInstance::requestFirmwareSaveWrite(const u8* saveData, u32 saveLength, u32 writeOffset, u32 writeLength)
 {
+    if (parkedNds) return;
     if (firmwareSave)
         firmwareSave->RequestFlush(saveData, saveLength, writeOffset, writeLength);
 }
 
 bool MelonInstance::saveState(Savestate* state)
 {
+    if (parkedNds) return false;
     if (!retroAchievementsManager->DoSavestate(state))
         return false;
 
@@ -536,6 +842,7 @@ bool MelonInstance::saveState(Savestate* state)
 
 bool MelonInstance::loadState(Savestate* state)
 {
+    if (parkedNds) return false;
     if (!retroAchievementsManager->DoSavestate(state))
         return false;
 
@@ -621,7 +928,7 @@ std::vector<RetroAchievements::RARuntimeAchievement> MelonInstance::getRuntimeAc
 
 void MelonInstance::updateRenderer()
 {
-    Renderer newRenderer = currentConfiguration->renderer;
+    Renderer newRenderer = localMultiplayerGraphics ? Renderer::Software : currentConfiguration->renderer;
 
     if (newRenderer != currentRenderer)
     {
@@ -639,6 +946,13 @@ void MelonInstance::updateRenderer()
             default: __builtin_unreachable();
         }
         currentRenderer = newRenderer;
+    }
+
+    if (localMultiplayerGraphics) {
+        auto& renderer = static_cast<SoftRenderer&>(nds->GPU.GetRenderer3D());
+        renderer.SetThreaded(true, nds->GPU);
+        renderer.SetHalfRate3D(true);
+        return;
     }
 
     switch (newRenderer)

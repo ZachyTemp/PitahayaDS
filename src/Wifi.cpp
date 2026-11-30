@@ -1,3 +1,4 @@
+#include "net/MPInterface.h"
 /*
     Copyright 2016-2025 melonDS team
 
@@ -948,6 +949,8 @@ bool Wifi::ProcessTX(TXSlot* slot, int num)
         }
         else if (slot->CurPhase == 2)
         {
+            if (MPInterface::ThreadIsDeterministic() && MPClientMask)
+                MPClientFail &= ~Platform::MP_RecvReplies(MPClientReplies, USTimestamp, MPClientMask, NDS.UserData);
             MPReplyTimer -= kTimerInterval;
             if (MPReplyTimer <= 0 && MPClientMask != 0)
             {
@@ -1762,7 +1765,7 @@ void Wifi::USTimer(u32 param)
             StartRX();
         }
 
-        if (USTimestamp >= NextSync)
+        if (MPInterface::ThreadIsDeterministic() ? !RXTimestamp : USTimestamp >= NextSync)
         {
             // TODO: not do this every tick if it fails to receive a frame!
             CheckRX(2);

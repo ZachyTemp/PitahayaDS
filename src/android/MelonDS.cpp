@@ -221,25 +221,14 @@ namespace MelonDSAndroid
 
     bool saveState(const char* path)
     {
+        Savestate state;
+        if (state.Error || !instance->saveState(&state) || state.Error)
+            return false;
+
         Platform::FileHandle* saveStateFile = Platform::OpenFile(path, Platform::FileMode::Write);
 
         if (!saveStateFile)
             return false;
-
-        Savestate state;
-        if (state.Error)
-        {
-            Platform::CloseFile(saveStateFile);
-            return false;
-        }
-
-        instance->saveState(&state);
-
-        if (state.Error)
-        {
-            Platform::CloseFile(saveStateFile);
-            return false;
-        }
 
         if (Platform::FileWrite(state.Buffer(), state.Length(), 1, saveStateFile) == 0)
         {

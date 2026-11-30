@@ -542,6 +542,10 @@ public:
 
     melonDS::NDS& NDS;
     u16 VCount = 0;
+    bool NetSync = false;
+    // The hidden NetSync replica uses an unthreaded software renderer.
+    bool SkipRender = false;
+    bool SkipHiddenDisplay = false;
     u16 TotalScanlines = 0;
     u16 DispStat[2] {};
     u8 VRAMCNT[9] {};

@@ -20,7 +20,7 @@
 #define MPINTERFACE_H
 
 #include <memory>
-#include "types.h"
+#include "../types.h"
 
 namespace melonDS
 {
@@ -45,10 +45,15 @@ struct MPPacketHeader
 
 class MPInterface
 {
+    inline static thread_local MPInterface* threadInterface = nullptr;
 public:
+    static void SetThreadInterface(MPInterface* instance) { threadInterface = instance; }
+    static bool ThreadIsDeterministic() { return threadInterface && threadInterface->IsDeterministic(); }
+    virtual bool IsDeterministic() const noexcept { return false; }
+
     virtual ~MPInterface() = default;
 
-    static MPInterface& Get() { return *Current; }
+    static MPInterface& Get();
     static MPInterfaceType GetType() { return CurrentType; }
     static void Set(MPInterfaceType type);
 
