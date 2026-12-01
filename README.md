@@ -18,6 +18,11 @@ PitahayaDS installs beside official melonDS. Its settings and controller mapping
 
 AI assisted with the implementation and generated the app icon. Device testing covered Mario Kart DS and loading a Dementium II save. If you report a problem, please include your device, game, renderer, and whether Potato mode was on.
 
+## Credits
+
+- The melonDS and melonDS Android contributors built the emulator and Android port that PitahayaDS is based on. [melonDS](https://github.com/melonDS-emu/melonDS) · [melonDS Android](https://github.com/rafaelvcaetano/melonDS-android)
+- Gilead Kutnick (Exophase), the developer of DraStic, wrote the replacement Nintendo DS BIOS for the ARM7 and ARM9 processors that PitahayaDS includes through melonDS. [BIOS copyright and license notice](https://github.com/ZachyTemp/PitahayaDS/blob/pitahaya-core/freebios/drastic_bios_readme.txt)
+
 ## Building
 
 ```sh
