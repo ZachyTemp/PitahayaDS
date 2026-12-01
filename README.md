@@ -34,7 +34,6 @@ AI assisted with the implementation and generated the app icon. Device testing c
 - NeytotheNey for sharing melonadeDS as an OpenGL and Compute reference and pointing out further display-capture optimizations. [melonadeDS](https://github.com/NeytotheNey/melonadeDS)
 - Gilead Kutnick (Exophase), the developer of DraStic, wrote the replacement Nintendo DS BIOS for the ARM7 and ARM9 processors that PitahayaDS includes through melonDS. [BIOS copyright and license notice](https://github.com/ZachyTemp/PitahayaDS/blob/pitahaya-core/freebios/drastic_bios_readme.txt)
 - The ENet contributors for the networking library used by multiplayer rooms. [ENet](https://github.com/lsalzman/enet)
-- Zachy (ZachyTemp) maintains PitahayaDS. Thanks to the players who tried early builds and shared feedback.
 
 ## Building
 
